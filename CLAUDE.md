@@ -20,7 +20,7 @@ what **tokio** is to Rust, or **boost::asio** is to C++.
 
 ## The xlang toolchain (`../xlang`)
 
-`../xlang` is the main xlang repository (the `xl` binary plus submodules: `xlc`, `xl-std`, `xl-llvm`, `xlang-docs`, …).
+`../xlang` is the main xlang repository (the `xl` binary plus submodules: `xlc`, `xl-std`, `xlang-docs`, …).
 Read only what you actually need from it.
 
 - **Do not read the compiler (`xlc`)** unless you need it to understand a compiler error you cannot otherwise resolve.
