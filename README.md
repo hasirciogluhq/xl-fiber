@@ -62,6 +62,10 @@ xl run examples/context.xl
 xl check index.xl
 ```
 
+## Releases
+
+Releases are made by [release-please](https://github.com/googleapis/release-please) from [Conventional Commits](https://www.conventionalcommits.org/) on `main` (`feat: ...`, `fix: ...`). It keeps a release pull request open; merging it writes `CHANGELOG.md`, tags the merge commit and creates the GitHub release. `version.xl` is set in the same step.
+
 ## Known limitations
 
 - A FiberContext is single-threaded. Cross-thread `post` is not supported yet.

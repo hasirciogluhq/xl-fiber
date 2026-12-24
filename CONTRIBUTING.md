@@ -13,7 +13,8 @@ Thanks for helping with xl-fiber.
 - Run `xl test`. All tests must pass.
 - Add a test in `test/*.test.xl` for any new behavior.
 - Write modern, compact xlang: classes, closures, `:=` and `for … in`.
-- Keep commit messages short and clear.
+- Write short [Conventional Commits](https://www.conventionalcommits.org/) (`feat: ...`, `fix: ...`). release-please picks the version
+  from them; do not edit `version.xl`, `CHANGELOG.md` or `.release-please-manifest.json` by hand.
 
 ## Developer Certificate of Origin
 
