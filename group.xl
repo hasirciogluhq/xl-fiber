@@ -1,0 +1,60 @@
+// TaskGroup: structured concurrency (tokio's JoinSet, Go's errgroup). The tasks of a group are waited for and cancelled together,
+// and none outlives the group.
+from "fiber" import WaitList, Wake, Fiber
+from "runtime" import FiberContext, Task
+from "std/collections/vec" import Vec
+
+/// What the scheduler keeps of a group: how many of its tasks are alive, and who waits for the last.
+export struct GroupState { live: usize, idle: WaitList }
+
+export class TaskGroup {
+    ctx: *FiberContext
+    state: GroupState
+    tasks: Vec<Task>
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.tasks = Vec<Task>()
+    }
+
+    /// Cancels the tasks that are left and waits for them to end, so a task may use what was declared before the group.
+    fn drop(self) {
+        if self.state.live == 0 { return }
+        self.cancel()
+        self.ctx.running().shields++
+        self.wait()
+        self.ctx.running().shields--
+    }
+
+    /// Tasks that have not finished.
+    fn count(self) -> usize { return self.state.live }
+
+    /// Suspends until every task of the group has finished. When this wait is interrupted the tasks are cancelled and the result
+    /// is false; `drop` or another `wait` sees them end.
+    fn wait(self) -> bool {
+        while self.state.live > 0 {
+            if self.ctx.waitOn(&self.state.idle) != Wake.Ready {
+                self.cancel()
+                return false
+            }
+        }
+        self.tasks.clear()
+        return true
+    }
+
+    fn cancel(self) {
+        for t in self.tasks { t.cancel() }
+    }
+}
+
+impl TaskGroup {
+    /// Starts `f()` as a task of the group.
+    fn spawn<F>(self: *TaskGroup, f: F) -> Task {
+        if self.tasks.length() >= 32 && self.tasks.length() > 2 * self.state.live {
+            self.tasks.retain(|t: *Task| !t.done())
+        }
+        local t := self.ctx.spawnIn(&self.state, f)
+        self.tasks.push(t)
+        return t
+    }
+}

@@ -1,69 +1,296 @@
-// Channel<T>: a bounded multi-producer multi-consumer queue between fibers of one FiberContext (tokio::sync::mpsc, Go
-// channels). `send` suspends while the buffer is full, `recv` while it is empty; `close` wakes everyone.
+// Channels between the fibers of one FiberContext.
+//   Channel<T>     a queue, many senders and receivers (tokio::sync::mpsc, Go channels)
+//   Oneshot<T>     one value, once
+//   Broadcast<T>   every subscriber gets every value
+//   Watch<T>       the latest value, and a way to wait for a newer one
+// SharedChannel (shared.xl) connects fibers of different threads.
+from "std" import panic
 from "std/collections/option" import Option
+from "std/collections/vec" import Vec
 from "std/mem/mem" import currentAllocator
-from "runtime" import FiberContext, FiberQueue
+from "fiber" import WaitList, Wake, Source
+from "runtime" import FiberContext
 
+/// The capacity of a channel whose senders never wait.
+export define UNBOUNDED = 9223372036854775807
+
+/// A FIFO queue. `send` suspends while the buffer is full, `recv` while it is empty; `close` wakes everyone. `for v in channel`
+/// receives until it is closed and drained.
 export class Channel<T> {
     ctx: *FiberContext
-    slots: *T           // ring buffer
+    slots: *T           // ring buffer of `room` slots, grown up to `cap`
+    room: usize
     cap: usize
     head: usize
     len: usize
     closed: bool
-    senders: FiberQueue
-    receivers: FiberQueue
+    senders: WaitList
+    receivers: WaitList
 
-    /// A channel buffering up to `cap` values (at least 1).
+    /// A channel buffering up to `cap` values (at least 1); `UNBOUNDED` for no limit.
     fn init(self, ctx: *FiberContext, cap: usize) {
         self.ctx = ctx
         self.cap = cap == 0 ? 1 : cap
-        self.slots = currentAllocator.alloc(sizeOf(T) * self.cap, alignOf(T)) as *T
-        self.head = 0
-        self.len = 0
-        self.closed = false
+        self.room = 0
+        self.slots = nil
     }
 
     fn drop(self) {
         while self.len > 0 { local v: T = self.take() }
-        currentAllocator.free(self.slots as *void)
+        if self.slots != nil { currentAllocator.free(self.slots as *void) }
     }
 
-    /// Queues `v`, suspending while the channel is full. False (and `v` dropped) once the channel is closed.
+    /// Queues `v`, suspending while the channel is full. False (and `v` dropped) once the channel is closed, or when the wait was
+    /// interrupted.
     fn send(self, v: T) -> bool {
-        while self.len == self.cap && !self.closed { self.ctx.waitOn(&self.senders) }
-        if self.closed { return false }
-        __builtin_write(&self.slots[(self.head + self.len) % self.cap], v)
+        while self.len == self.cap && !self.closed {
+            if self.ctx.waitOn(&self.senders) != Wake.Ready { return false }
+        }
+        return self.trySend(v)
+    }
+
+    /// Queues `v` when there is room; false (and `v` dropped) otherwise. Never suspends, and may be called outside a fiber.
+    fn trySend(self, v: T) -> bool {
+        if self.closed || self.len == self.cap { return false }
+        if self.len == self.room { self.grow() }
+        __builtin_write(&self.slots[(self.head + self.len) % self.room], v)
         self.len++
-        self.ctx.wake(self.receivers.pop())
+        self.receivers.wakeOne()
         return true
     }
 
-    /// The oldest value, suspending while the channel is empty. None once it is closed and drained.
+    /// The oldest value, suspending while the channel is empty. None once it is closed and drained, or when the wait was
+    /// interrupted.
     fn recv(self) -> Option<T> {
         while self.len == 0 {
-            if self.closed { return Option.None }
-            self.ctx.waitOn(&self.receivers)
+            if self.closed || self.ctx.waitOn(&self.receivers) != Wake.Ready { return Option.None }
         }
+        return self.tryRecv()
+    }
+
+    /// The oldest value if there is one now. Never suspends.
+    fn tryRecv(self) -> Option<T> {
+        if self.len == 0 { return Option.None }
         local v: T = self.take()
-        self.ctx.wake(self.senders.pop())
+        self.senders.wakeOne()
         return Option.Some(v)
     }
+
+    /// `recv`, the protocol of the iterating `for`.
+    fn next(self) -> Option<T> { return self.recv() }
 
     /// No more sends; receivers still drain what is buffered.
     fn close(self) {
         self.closed = true
-        while !self.senders.isEmpty() { self.ctx.wake(self.senders.pop()) }
-        while !self.receivers.isEmpty() { self.ctx.wake(self.receivers.pop()) }
+        self.senders.wakeAll()
+        self.receivers.wakeAll()
     }
 
     fn length(self) -> usize { return self.len }
     fn isClosed(self) -> bool { return self.closed }
 
+    /// For `select`: ready when `recv` would not suspend.
+    fn readable(self) -> Source {
+        local ready: fn(*void) -> bool = canRecv<T>
+        return Source { ready: ready, arg: self as *void, list: &self.receivers }
+    }
+
+    /// For `select`: ready when `send` would not suspend.
+    fn writable(self) -> Source {
+        local ready: fn(*void) -> bool = canSend<T>
+        return Source { ready: ready, arg: self as *void, list: &self.senders }
+    }
+
     fn take(self) -> T {
         local v: T = __builtin_read(&self.slots[self.head])
-        self.head = (self.head + 1) % self.cap
+        self.head = (self.head + 1) % self.room
         self.len--
         return v
+    }
+
+    fn grow(self) {
+        local room: usize = self.room == 0 ? 8 : self.room * 2
+        if room > self.cap { room = self.cap }
+        local slots := currentAllocator.alloc(sizeOf(T) * room, alignOf(T)) as *T
+        if slots == nil { panic("xl-fiber: out of memory for a channel") }
+        for i in 0..self.len { __builtin_write(&slots[i], __builtin_read(&self.slots[(self.head + i) % self.room])) }
+        if self.slots != nil { currentAllocator.free(self.slots as *void) }
+        self.slots = slots
+        self.room = room
+        self.head = 0
+    }
+}
+
+fn canRecv<T>(p: *void) -> bool {
+    local ch := p as *Channel<T>
+    return ch.len > 0 || ch.closed
+}
+
+fn canSend<T>(p: *void) -> bool {
+    local ch := p as *Channel<T>
+    return ch.len < ch.cap || ch.closed
+}
+
+/// One value handed over once.
+export class Oneshot<T> {
+    ctx: *FiberContext
+    value: Option<T>
+    closed: bool                // set or given up
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.value = Option.None
+    }
+
+    /// Stores the value; false (and `v` dropped) when there was one before.
+    fn send(self, v: T) -> bool {
+        if self.closed { return false }
+        self.value = Option.Some(v)
+        self.close()
+        return true
+    }
+
+    /// No value will come: `recv` returns None.
+    fn close(self) {
+        self.closed = true
+        self.waiters.wakeAll()
+    }
+
+    /// Whether `recv` would return at once.
+    fn isReady(self) -> bool { return self.closed }
+
+    /// Takes the value, suspending until it is there. None when it was taken before, will never come, or the wait was interrupted.
+    fn recv(self) -> Option<T> {
+        while !self.closed {
+            if self.ctx.waitOn(&self.waiters) != Wake.Ready { return Option.None }
+        }
+        local v: Option<T> = __builtin_read(&self.value)
+        __builtin_write(&self.value, Option.None)
+        return v
+    }
+
+    fn readable(self) -> Source {
+        local ready: fn(*void) -> bool = oneshotReady<T>
+        return Source { ready: ready, arg: self as *void, list: &self.waiters }
+    }
+}
+
+fn oneshotReady<T>(p: *void) -> bool { return (p as *Oneshot<T>).closed }
+
+/// The queue of one subscriber, and how many values it was too slow for.
+class Feed<T> {
+    queue: Channel<T>
+    lost: u64
+
+    fn init(self, ctx: *FiberContext, cap: usize) { self.queue = Channel<T>(ctx, cap) }
+}
+
+/// Sends a copy of every value to every subscriber. A subscriber that falls `cap` values behind loses the oldest ones, so a slow
+/// one never holds up the sender. `T` is copied bitwise, or with its `clone` method when it owns something.
+export class Broadcast<T> {
+    ctx: *FiberContext
+    cap: usize
+    feeds: Vec<*Feed<T>>
+    closed: bool
+
+    fn init(self, ctx: *FiberContext, cap: usize) {
+        self.ctx = ctx
+        self.cap = cap == 0 ? 1 : cap
+        self.feeds = Vec<*Feed<T>>()
+    }
+
+    /// Subscriptions must be gone before the Broadcast is.
+    fn drop(self) {
+        if self.feeds.length() > 0 { panic("xl-fiber: a Broadcast was dropped before its subscriptions") }
+    }
+
+    /// Gets the values sent from now on.
+    fn subscribe(self) -> Subscription<T> {
+        local f := new Feed<T>(self.ctx, self.cap)
+        if self.closed { f.queue.close() }
+        self.feeds.push(f)
+        return Subscription<T>(self, f)
+    }
+
+    /// Never suspends. Returns how many subscribers got the value.
+    fn send(self, v: T) -> usize {
+        if self.closed { return 0 }
+        for feed in self.feeds {
+            local f := *feed
+            if f.queue.length() == self.cap {
+                local oldest: T = f.queue.take()
+                f.lost++
+            }
+            if __builtin_needsDrop<T>() { f.queue.trySend(v.clone()) } else { f.queue.trySend(__builtin_read(&v)) }
+        }
+        return self.feeds.length()
+    }
+
+    /// Subscribers still receive what is queued, then None.
+    fn close(self) {
+        self.closed = true
+        for f in self.feeds { (*f).queue.close() }
+    }
+}
+
+export class Subscription<T> {
+    source: *Broadcast<T>
+    feed: *Feed<T>
+
+    fn init(self, source: *Broadcast<T>, feed: *Feed<T>) {
+        self.source = source
+        self.feed = feed
+    }
+
+    fn drop(self) {
+        for i in 0..self.source.feeds.length() {
+            if *self.source.feeds.get(i) == self.feed {
+                self.source.feeds.swapRemove(i)
+                break
+            }
+        }
+        delete self.feed
+    }
+
+    fn recv(self) -> Option<T> { return self.feed.queue.recv() }
+    fn tryRecv(self) -> Option<T> { return self.feed.queue.tryRecv() }
+    fn next(self) -> Option<T> { return self.recv() }
+    /// Values this subscriber was too slow for.
+    fn lost(self) -> u64 { return self.feed.lost }
+    fn readable(self) -> Source { return self.feed.queue.readable() }
+}
+
+/// Holds the latest value of something that changes, such as a configuration.
+export class Watch<T> {
+    ctx: *FiberContext
+    value: T
+    version: u64
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext, first: T) {
+        self.ctx = ctx
+        __builtin_write(&self.value, first)
+        self.version = 1
+    }
+
+    /// Replaces the value and wakes everyone who waits for a change.
+    fn set(self, v: T) {
+        self.value = v
+        self.version++
+        self.waiters.wakeAll()
+    }
+
+    /// The current value; the pointer is valid until the next `set`.
+    fn get(self) -> *T { return &self.value }
+
+    /// Suspends until there is a value newer than `*seen`, a version the caller keeps (0 at first: returns at once), and updates
+    /// `*seen`. Values that came and went in between are skipped. False when the wait was interrupted.
+    fn changed(self, seen: *u64) -> bool {
+        while *seen == self.version {
+            if self.ctx.waitOn(&self.waiters) != Wake.Ready { return false }
+        }
+        *seen = self.version
+        return true
     }
 }

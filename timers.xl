@@ -1,0 +1,60 @@
+// The timer heap of a FiberContext: fibers ordered by `wakeAt`. Each knows its place, so a wait that ends early leaves the heap
+// in O(log n).
+from "std/collections/vec" import Vec
+from "fiber" import Fiber
+
+export class TimerHeap {
+    items: Vec<*Fiber>
+
+    fn init(self) { self.items = Vec<*Fiber>() }
+
+    fn isEmpty(self) -> bool { return self.items.length() == 0 }
+
+    /// The fiber due first; the heap must not be empty.
+    fn first(self) -> *Fiber { return *self.items.get(0) }
+
+    fn push(self, fb: *Fiber) {
+        self.items.push(fb)
+        self.up(self.items.length() - 1, fb)
+    }
+
+    /// Takes `fb` out; nothing happens when it is not in the heap.
+    fn remove(self, fb: *Fiber) {
+        if fb.heapAt == 0 { return }
+        local hole := fb.heapAt - 1
+        fb.heapAt = 0
+        local last := self.items.pop()
+        if last == fb { return }
+        self.up(hole, last)
+        self.down(last.heapAt - 1, last)
+    }
+
+    fn put(self, i: usize, fb: *Fiber) {
+        self.items.set(i, fb)
+        fb.heapAt = i + 1
+    }
+
+    fn up(self, from_: usize, fb: *Fiber) {
+        local i := from_
+        while i > 0 {
+            local parent := *self.items.get((i - 1) / 2)
+            if parent.wakeAt <= fb.wakeAt { break }
+            self.put(i, parent)
+            i = (i - 1) / 2
+        }
+        self.put(i, fb)
+    }
+
+    fn down(self, from_: usize, fb: *Fiber) {
+        local i := from_
+        local n := self.items.length()
+        while 2 * i + 1 < n {
+            local c := 2 * i + 1
+            if c + 1 < n && (*self.items.get(c + 1)).wakeAt < (*self.items.get(c)).wakeAt { c++ }
+            if fb.wakeAt <= (*self.items.get(c)).wakeAt { break }
+            self.put(i, *self.items.get(c))
+            i = c
+        }
+        self.put(i, fb)
+    }
+}
