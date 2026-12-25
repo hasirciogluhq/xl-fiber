@@ -1,0 +1,228 @@
+// TCP and UDP on the loopback interface.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Option, ipv4
+from "../runtime" import FiberContext, nowMs
+from "../fiber" import ERR_CLOSED, ERR_TIMED_OUT
+from "../net" import TcpStream, TcpListener, UdpSocket, listenTcp, connectTcp, bindUdp, ERR_END, ERR_TOO_LONG, ERR_ADDRESS
+from "../group" import TaskGroup
+
+fn listenHere(ctx: *FiberContext) -> TcpListener { return listenTcp(ctx, String("127.0.0.1"), 0).unwrap() }
+
+fn dial(ctx: *FiberContext, port: u16) -> TcpStream { return connectTcp(ctx, String("127.0.0.1"), port).unwrap() }
+
+/// Answers every line of every connection with the same line.
+fn echoServer(ctx: *FiberContext, l: *TcpListener, connections: i32) {
+    local group := TaskGroup(ctx)
+    for i in 0..connections {
+        local conn := new TcpStream(ctx, -1)
+        *conn = l.accept().unwrap()
+        group.spawn(move || {
+            while true {
+                local line := conn.readLine(1000).unwrap()
+                if line.isNone() { break }
+                local text := line.unwrap()
+                text.push(b'\n')
+                conn.write(&text)
+            }
+            delete conn
+        })
+    }
+    group.wait()
+}
+
+fn manyClients(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    local answers: i64 = 0
+    local (rt, port, n) = (&ctx, l.port(), &answers)
+    ctx.spawn(|| { echoServer(&ctx, &l, 100) })
+    for i in 0..100 {
+        ctx.spawn(move || {
+            local c := dial(rt, port)
+            for k in 0..10 {
+                local text := String("hello ")
+                text.push(b'a' + (i % 26) as u8)
+                text.append("\r\n")
+                c.write(&text)
+                local back := c.readLine(100).unwrap().unwrap()
+                if back.length() == 7 && back.at(6) == b'a' + (i % 26) as u8 { *n += 1 }
+            }
+        })
+    }
+    ctx.run()
+    expectEq(t, answers, 1000)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn reading(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    ctx.spawn(|| {
+        local c := l.accept().unwrap()
+        c.write(String("first\r\nsec"))
+        ctx.sleepFor(3)
+        c.write(String("ond\n\nABCDEFtail"))
+        c.finish()
+        local all := String()
+        expectEq(t, c.readAll(&all).unwrap() as i64, 3)      // still open the other way
+        expectEqStr(t, all.asStr(), "bye")
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        expectEq(t, c.peer().unwrap().1 as i64, l.port() as i64)
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "first")
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "second")
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "")
+        local s := String()
+        expectEq(t, c.readExact(&s, 4).unwrap() as i64, 4)
+        expectEq(t, c.read(&s, 2).unwrap() as i64, 2)
+        expectEqStr(t, s.asStr(), "ABCDEF")
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "tail")
+        expectTrue(t, c.readLine(80).unwrap().isNone())
+        expectEq(t, c.read(&s, 2).unwrap() as i64, 0)
+        expectEq(t, c.readExact(&s, 1).unwrapErr() as i64, ERR_END)
+        c.write(String("bye"))
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn longLines(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    ctx.spawn(|| {
+        local c := l.accept().unwrap()
+        c.write(String("12345\r\n12345\n123456\n"))
+        ctx.sleepFor(5)
+        c.write(String(100000, b'x'))
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        expectEq(t, c.readLine(5).unwrap().unwrap().length() as i64, 5)
+        expectEq(t, c.readLine(5).unwrap().unwrap().length() as i64, 5)
+        expectEq(t, c.readLine(5).unwrapErr() as i64, ERR_TOO_LONG)
+        c.readLine(10)
+        expectEq(t, c.readLine(1000).unwrapErr() as i64, ERR_TOO_LONG)
+    })
+    ctx.run()
+}
+
+/// Both directions at once with more data than the socket buffers hold: a runtime that watches only one direction hangs here.
+fn fullDuplex(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    local (a, b) = (0 as usize, 0 as usize)
+    local (pa, pb) = (&a, &b)
+    local serve := |c: *TcpStream, got: *usize| {
+        local group := TaskGroup(&ctx)
+        group.spawn(move || {
+            c.write(String(8000000, b'z'))
+            c.finish()
+        })
+        group.spawn(move || {
+            local in := String()
+            *got = c.readAll(&in).unwrap()
+        })
+        group.wait()
+    }
+    ctx.spawn(|| {
+        local c := l.accept().unwrap()
+        serve(&c, pa)
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        serve(&c, pb)
+    })
+    ctx.run()
+    expectEq(t, a as i64, 8000000)
+    expectEq(t, b as i64, 8000000)
+}
+
+fn timeoutsAndClose(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    local (code, after, accepted) = (0, 0, 0)
+    ctx.spawn(|| {
+        local c := l.accept().unwrap()
+        local s := String()
+        expectFalse(t, ctx.timeout(10, || { code = c.read(&s, 10).unwrapErr() }))
+        // the connection is still good
+        expectEq(t, c.read(&s, 10).unwrap() as i64, 2)
+        // closed by another fiber while this one reads
+        ctx.spawn(|| {
+            ctx.sleepFor(3)
+            c.close()
+            l.close()
+        })
+        after = c.read(&s, 10).unwrapErr()
+        expectEq(t, c.write(String("x")).unwrapErr() as i64, ERR_CLOSED)
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        ctx.sleepFor(25)
+        c.write(String("ok"))
+        accepted = l.accept().unwrapErr()
+    })
+    ctx.run()
+    expectEq(t, code as i64, ERR_TIMED_OUT)
+    expectEq(t, after as i64, ERR_CLOSED)
+    expectEq(t, accepted as i64, ERR_CLOSED)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn connecting(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        local port: u16 = 0
+        {
+            local l := listenHere(&ctx)
+            port = l.port()
+        }
+        expectTrue(t, connectTcp(&ctx, String("127.0.0.1"), port).unwrapErr() < 0)       // nobody listens any more
+        expectEq(t, listenTcp(&ctx, String("not an address"), 0).unwrapErr() as i64, ERR_ADDRESS)
+        local l := listenHere(&ctx)
+        local c := connectTcp(&ctx, String("localhost"), l.port())                       // looked up on the pool
+        expectTrue(t, c.isOk())
+    })
+    ctx.run()
+}
+
+fn datagrams(t: *T) {
+    local ctx := FiberContext()
+    local server := bindUdp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local echoed := String()
+    ctx.spawn(|| {
+        for i in 0..2 {
+            local d := server.recvFrom().unwrap()
+            server.sendTo(&d.data, &d.ip, d.port)
+        }
+    })
+    ctx.spawn(|| {
+        local c := bindUdp(&ctx, String("127.0.0.1"), 0).unwrap()
+        local ip := ipv4(0x7F000001)
+        local (one, none) = (String("one"), String())
+        ctx.sleepFor(2)
+        c.sendTo(&one, &ip, server.port())
+        c.sendTo(&none, &ip, server.port())
+        local d := c.recvFrom().unwrap()
+        echoed.append(&d.data)
+        expectTrue(t, d.ip == ip && d.port == server.port())
+        expectEq(t, c.recvFrom().unwrap().data.length() as i64, 0)          // an empty datagram is one too
+        expectFalse(t, ctx.timeout(5, || { expectEq(t, c.recvFrom().unwrapErr() as i64, ERR_TIMED_OUT) }))
+    })
+    ctx.run()
+    expectEqStr(t, echoed.asStr(), "one")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "100 clients of an echo server", manyClients)
+    test(&s, "read, readExact, readLine, readAll, finish", reading)
+    test(&s, "readLine has a limit", longLines)
+    test(&s, "full duplex", fullDuplex)
+    test(&s, "timeouts and close", timeoutsAndClose)
+    test(&s, "connect: refused, bad address, by name", connecting)
+    test(&s, "UDP", datagrams)
+    return suiteRun(&s)
+}
