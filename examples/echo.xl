@@ -1,0 +1,37 @@
+// A TCP echo server, a fiber for each client: `xl run examples/echo.xl`, then `nc 127.0.0.1 7000`.
+from "std" import String, println
+from "../runtime" import FiberContext
+from "../net" import TcpStream, listenTcp
+
+@entry fn main() -> i32 {
+    local ctx := FiberContext()
+    local listening := listenTcp(&ctx, String("127.0.0.1"), 7000)
+    if listening.isErr() {
+        println("cannot listen: {}", listening.unwrapErr())
+        return 1
+    }
+    local listener := listening.unwrap()
+    println("listening on 127.0.0.1:{}", listener.port())
+    ctx.spawn(|| {
+        while true {
+            local got := listener.accept()
+            if got.isErr() { break }
+            local client := new TcpStream(&ctx, -1)     // on the heap: the fiber outlives this loop round
+            *client = got.unwrap()
+            ctx.spawn(move || {
+                while true {
+                    local line := client.readLine(4096)
+                    if line.isErr() { break }
+                    local text := line.unwrap()
+                    if text.isNone() { break }
+                    local answer := text.unwrap()
+                    answer.push(b'\n')
+                    if client.write(&answer).isErr() { break }
+                }
+                delete client
+            })
+        }
+    })
+    ctx.run()
+    return 0
+}

@@ -1,0 +1,135 @@
+// The HTTP server on fibers: one thread, several threads, slow clients and shutdown.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Engine, Context, format
+from "../runtime" import FiberContext, nowMs
+from "../fiber" import ERR_CLOSED
+from "../net" import TcpStream, listenTcp, connectTcp
+from "../http" import HttpServer, fiberContext
+from "../multi" import Runtime
+
+fn makeEngine(e: *Engine) {
+    e.GET("/n/:id", fn(c: *Context) { c.String(200, format("id={};", c.Param("id")).asStr()) })
+    e.GET("/slow", fn(c: *Context) {
+        fiberContext(c).sleepFor(20)
+        c.String(200, "slow")
+    })
+}
+
+/// Sends a GET and returns the body, reading the head line by line.
+fn get(c: *TcpStream, path: String) -> String {
+    local req := String("GET ")
+    req.append(&path)
+    req.append(" HTTP/1.1\r\nHost: test\r\n\r\n")
+    c.write(&req)
+    local size: usize = 0
+    while true {
+        local r := c.readLine(1000)
+        if r.isErr() { return String("error") }
+        local line := r.unwrap()
+        if line.isNone() { return String("closed") }
+        local text := line.unwrap().toLowerAscii()
+        if text.length() == 0 { break }
+        if text.startsWith("content-length: ") {
+            size = 0
+            for i in 16..text.length() { size = size * 10 + (text.at(i) - b'0') as usize }
+        }
+    }
+    local body := String()
+    c.readExact(&body, size)
+    return body
+}
+
+fn manySlowRequests(t: *T) {
+    local ctx := FiberContext()
+    local engine := Engine()
+    makeEngine(&engine)
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local server := HttpServer(&ctx, &engine)
+    local (good, left, code) = (0, 50, 0)
+    local start := nowMs()
+    ctx.spawn(|| { code = server.serve(&l) })
+    local (rt, port, ok, open, li) = (&ctx, l.port(), &good, &left, &l)
+    for i in 0..50 {
+        ctx.spawn(move || {
+            {
+                local c := connectTcp(rt, String("127.0.0.1"), port).unwrap()
+                local id := format("/n/{}", i)
+                if get(&c, String("/slow")).equals("slow") { *ok += 1 }
+                if get(&c, id).equals(format("id={};", i).asStr()) { *ok += 1 }       // the connection is kept
+            }
+            *open -= 1
+            if *open == 0 { li.close() }
+        })
+    }
+    ctx.run()
+    expectEq(t, good as i64, 100)
+    expectEq(t, code as i64, ERR_CLOSED)
+    expectTrue(t, nowMs() - start < 800)                 // one after another would take a second
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn silentClients(t: *T) {
+    local ctx := FiberContext()
+    local engine := Engine()
+    makeEngine(&engine)
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local server := HttpServer(&ctx, &engine)
+    server.timeoutMs = 15
+    local ended := false
+    local task := ctx.spawn(|| { server.serve(&l) })
+    ctx.spawn(|| {
+        local c := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        c.write(String("GET /n/1 HT"))
+        local rest := String()
+        ended = c.readAll(&rest).isOk()                  // the server hangs up
+        local idle := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        ctx.yieldNow()
+        task.cancel()                                    // with a connection open
+        expectTrue(t, task.join())
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, ended)
+    expectTrue(t, nowMs() - start < 2000)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn severalThreads(t: *T) {
+    local engine := Engine()
+    makeEngine(&engine)
+    local good: i64 = 0
+    local clients := FiberContext()
+    local l := listenTcp(&clients, String("127.0.0.1"), 0).unwrap()
+    {
+        local rt := Runtime(3)
+        local (li, e) = (&l, &engine)
+        for i in 0 as usize..3 {
+            rt.spawnOn(i, move |ctx: *FiberContext| {
+                local mine := li.share(ctx)
+                local server := HttpServer(ctx, e)
+                server.serve(&mine)
+            })
+        }
+        local (cx, port, ok) = (&clients, l.port(), &good)
+        for i in 0..30 {
+            clients.spawn(move || {
+                local c := connectTcp(cx, String("127.0.0.1"), port).unwrap()
+                for k in 0..20 {
+                    if get(&c, format("/n/{}", i * 100 + k)).equals(format("id={};", i * 100 + k).asStr()) { *ok += 1 }
+                }
+            })
+        }
+        clients.run()
+        rt.shutdown()
+    }
+    expectEq(t, good, 600)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "50 clients of a slow handler on one thread", manySlowRequests)
+    test(&s, "silent clients are cut, cancel ends the server", silentClients)
+    test(&s, "three threads accept from one port", severalThreads)
+    return suiteRun(&s)
+}

@@ -1,0 +1,35 @@
+// An HTTP server on every CPU: `xl run examples/http.xl`, then open http://127.0.0.1:8080/ or /slow.
+from "std" import String, Engine, Context, println
+from "../runtime" import FiberContext
+from "../net" import listenTcp
+from "../http" import HttpServer, fiberContext
+from "../multi" import Runtime
+
+@entry fn main() -> i32 {
+    local engine := Engine()
+    engine.GET("/", fn(c: *Context) { c.String(200, "hello from a fiber\n") })
+    engine.GET("/slow", fn(c: *Context) {
+        fiberContext(c).sleepFor(1000)                  // holds up nobody else
+        c.String(200, "done\n")
+    })
+
+    local main := FiberContext()
+    local listening := listenTcp(&main, String("127.0.0.1"), 8080)
+    if listening.isErr() {
+        println("cannot listen: {}", listening.unwrapErr())
+        return 1
+    }
+    local listener := listening.unwrap()
+    local rt := Runtime(0)
+    println("http://127.0.0.1:{} on {} threads", listener.port(), rt.threadCount())
+    local (l, e) = (&listener, &engine)
+    for i in 0..rt.threadCount() {
+        rt.spawnOn(i, move |ctx: *FiberContext| {
+            local mine := l.share(ctx)
+            local server := HttpServer(ctx, e)
+            server.serve(&mine)
+        })
+    }
+    rt.wait()
+    return 0
+}
