@@ -7,11 +7,12 @@ from "../src/runtime" import FiberContext
 from "../src/net" import connectTls, listenTls, TlsListener, ERR_CERT
 from "../src/fiber" import ERR_TIMED_OUT
 
-/// A self-signed certificate for `localhost` in `dir`, as `dir/cert.pem` and `dir/key.pem`. False when openssl fails.
+/// A self-signed certificate for `localhost` in `dir`, as `dir/cert.pem` and `dir/key.pem`. False when openssl fails. `dir` is relative:
+/// the /tmp of Git Bash is another directory than that of a Windows program. MSYS_NO_PATHCONV keeps it from taking /CN for a path.
 fn makeCert(dir: *String) -> bool {
     local c := Command(String("sh"))
     c.arg(String("-c"))
-    c.arg(String("mkdir -p \"$1\" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
     c.arg(String("sh"))
     c.arg(dir.clone())
     if c.start().isSome() { return false }
@@ -25,7 +26,7 @@ fn serverIn(ctx: *FiberContext, dir: *String) -> TlsListener {
 
 /// The client refuses a certificate that no trusted root signed.
 fn untrusted(t: *T) {
-    local dir := format("/tmp/xl-fiber-tls-{}-untrusted", id())
+    local dir := format(".xlang/tls-{}-untrusted", id())
     expectTrue(t, makeCert(&dir))
     local ctx := FiberContext()
     local l := serverIn(&ctx, &dir)
@@ -42,7 +43,7 @@ fn untrusted(t: *T) {
 
 /// Round trip, and 300 KB sent by the client, over a certificate the test trusts.
 fn roundTrip(t: *T) {
-    local dir := format("/tmp/xl-fiber-tls-{}-trusted", id())
+    local dir := format(".xlang/tls-{}-trusted", id())
     expectTrue(t, makeCert(&dir))
     trustSetBundle(format("{}/cert.pem", &dir).cstr())
     local ctx := FiberContext()
@@ -74,7 +75,7 @@ fn roundTrip(t: *T) {
 
 /// The certificate is for `localhost`, so a connection to the address 127.0.0.1 is refused.
 fn wrongName(t: *T) {
-    local dir := format("/tmp/xl-fiber-tls-{}-name", id())
+    local dir := format(".xlang/tls-{}-name", id())
     expectTrue(t, makeCert(&dir))
     trustSetBundle(format("{}/cert.pem", &dir).cstr())
     local ctx := FiberContext()
@@ -92,7 +93,7 @@ fn wrongName(t: *T) {
 
 /// A wait for the next data that a timeout ends leaves the connection usable: the data comes later and is read.
 fn idleTimeout(t: *T) {
-    local dir := format("/tmp/xl-fiber-tls-{}-idle", id())
+    local dir := format(".xlang/tls-{}-idle", id())
     expectTrue(t, makeCert(&dir))
     trustSetBundle(format("{}/cert.pem", &dir).cstr())
     local ctx := FiberContext()
