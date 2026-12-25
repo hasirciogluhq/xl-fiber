@@ -20,7 +20,7 @@ function can suspend.
 | `shared` | `SharedChannel<T>` between fibers of different threads |
 | `sync` | `Mutex`, `RwLock`, `Semaphore`, `Event`, `Notify`, `WaitGroup`, `Barrier`, `Interval` |
 | `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `UdpSocket`, `listenTcp`, `connectTcp`, `bindUdp` |
-| `http` | `HttpServer`: the router of `std/http` with a fiber for each connection |
+| `http` | `HttpServer`: the router of `std/http`, or one of your own, with a fiber for each connection |
 | `blocking` | `blocking(&ctx, f)` runs a call that blocks on a pool of OS threads |
 | `context`, `stack` | The context switch, in assembly for x86-64 (System V, Windows) and arm64, and pooled stacks with guard pages |
 

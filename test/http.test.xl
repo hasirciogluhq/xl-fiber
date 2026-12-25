@@ -94,6 +94,39 @@ fn silentClients(t: *T) {
     expectEq(t, ctx.pending() as i64, 0)
 }
 
+fn count(router: *void, c: *Context) {
+    *(router as *i64) += 1
+    if c.path == "/slow" { fiberContext(c).sleepFor(40) }
+    c.String(200, c.path)
+}
+
+fn closing(t: *T) {
+    local ctx := FiberContext()
+    local answered: i64 = 0
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local server := HttpServer(&ctx, &answered as *void, count)              // a router of our own
+    local (code, last, rest) = (0, String(), String())
+    ctx.spawn(|| { code = server.serve(&l) })
+    ctx.spawn(|| {
+        local idle := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        expectEqStr(t, get(&idle, String("/a")).asStr(), "/a")
+        ctx.sleepFor(15)                                     // the slow request is under way by now
+        l.close()
+        expectTrue(t, idle.readAll(&rest).isOk())            // the server hangs up, long before `timeoutMs`
+    })
+    ctx.spawn(|| {
+        local busy := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        last = get(&busy, String("/slow"))
+        expectTrue(t, busy.readAll(&rest).isOk())
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start < 2000)
+    expectEqStr(t, last.asStr(), "/slow")
+    expectEq(t, answered, 2)
+    expectEq(t, code as i64, ERR_CLOSED)
+}
+
 fn severalThreads(t: *T) {
     local engine := Engine()
     makeEngine(&engine)
@@ -130,6 +163,7 @@ fn severalThreads(t: *T) {
     suiteInit(&s)
     test(&s, "50 clients of a slow handler on one thread", manySlowRequests)
     test(&s, "silent clients are cut, cancel ends the server", silentClients)
+    test(&s, "after a close idle connections end and requests are finished", closing)
     test(&s, "three threads accept from one port", severalThreads)
     return suiteRun(&s)
 }
