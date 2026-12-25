@@ -1,0 +1,271 @@
+// Work across OS threads: the blocking pool, SharedChannel, postRemote and the multi-threaded Runtime.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Vec, threadId, threadStart, threadJoin
+from "std/sys" import Poller
+from "../runtime" import FiberContext, nowMs
+from "../channel" import UNBOUNDED
+from "../blocking" import blocking
+from "../shared" import SharedChannel
+from "../multi" import Runtime
+
+/// Blocks the OS thread.
+fn sleepMs(ms: i32) {
+    local (p, none) = (Poller(), Vec<usize>())
+    p.wait(&none, ms)
+}
+
+fn blockingLetsOthersRun(t: *T) {
+    local ctx := FiberContext()
+    local (ticks, other) = (0, 0 as i64)
+    local ended := 0
+    local (rt, n) = (&ctx, &ended)
+    for i in 0..4 {
+        ctx.spawn(move || {
+            blocking(rt, || { sleepMs(100) })
+            *n += 1
+        })
+    }
+    ctx.spawn(|| { blocking(&ctx, || { other = threadId() }) })
+    ctx.spawn(|| {
+        while ended < 4 {
+            ctx.sleepFor(2)
+            ticks++
+        }
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start < 350)                 // side by side
+    expectTrue(t, ticks >= 3)
+    expectTrue(t, other != 0 && other != threadId())
+}
+
+fn blockingIsNotCut(t: *T) {
+    local ctx := FiberContext()
+    local (done, inTime, slept) = (false, true, true)
+    ctx.spawn(|| {
+        inTime = ctx.timeout(5, || {
+            blocking(&ctx, || {
+                sleepMs(20)
+                done = true
+            })
+            expectTrue(t, done)
+            slept = ctx.sleepFor(1000)
+        })
+    })
+    ctx.run()
+    expectTrue(t, done && !inTime && !slept)
+}
+
+fn manyBlockingCalls(t: *T) {
+    local ctx := FiberContext()
+    local sum: i64 = 0
+    local (rt, s) = (&ctx, &sum)
+    for i in 1..=500 {
+        ctx.spawn(move || {
+            local v: i64 = 0
+            blocking(rt, || { v = i as i64 * 2 })
+            *s += v
+        })
+    }
+    ctx.run()
+    expectEq(t, sum, 250500)
+}
+
+struct Remote { ctx: *FiberContext, sum: *i64 }
+
+fn postFromThread(p: *void) {
+    local r := p as *Remote
+    local (ctx, sum) = (r.ctx, r.sum)
+    for i in 1..=1000 { ctx.postRemote(move || { *sum += i as i64 }) }
+    ctx.release()
+}
+
+fn postRemoteFromThreads(t: *T) {
+    local ctx := FiberContext()
+    local sum: i64 = 0
+    local r := Remote { ctx: &ctx, sum: &sum }
+    ctx.hold()
+    ctx.hold()
+    local a := threadStart(postFromThread, &r as *void)
+    local b := threadStart(postFromThread, &r as *void)
+    ctx.run()
+    threadJoin(a)
+    threadJoin(b)
+    expectEq(t, sum, 1001000)
+    expectTrue(t, ctx.fiberCount() <= 2000)
+}
+
+fn stopFromThread(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| { ctx.sleepFor(60000) })
+    local th := threadStart(stopSoon, &ctx as *void)
+    local start := nowMs()
+    ctx.run()
+    threadJoin(th)
+    expectTrue(t, nowMs() - start < 5000)
+    expectEq(t, ctx.pending() as i64, 1)
+    ctx.shutdown()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn stopSoon(p: *void) {
+    sleepMs(5)
+    (p as *FiberContext).stop()
+}
+
+fn runtimeRunsOnThreads(t: *T) {
+    local sums: [i64; 4] = [0; 4]
+    local ids: [i64; 4] = [0; 4]
+    {
+        local rt := Runtime(4)
+        expectEq(t, rt.threadCount() as i64, 4)
+        local (s, id) = (&sums, &ids)
+        for i in 0 as usize..4 {
+            for k in 1..=100 {
+                rt.spawnOn(i, move |ctx: *FiberContext| {
+                    ctx.sleepFor(k % 3)
+                    (*s)[i] += k as i64
+                    (*id)[i] = threadId()
+                })
+            }
+        }
+        rt.wait()
+    }
+    for i in 0 as usize..4 {
+        expectEq(t, sums[i], 5050)
+        for k in 0 as usize..i { expectTrue(t, ids[i] != ids[k]) }
+    }
+}
+
+fn runtimeSpawnsFromTasks(t: *T) {
+    local rt := Runtime(3)
+    local count: i64 = 0
+    local (r, n) = (&rt, &count)
+    for i in 0..10 {
+        rt.spawn(move |ctx: *FiberContext| {
+            ctx.yieldNow()
+            for k in 0..10 {
+                r.spawn(move |inner: *FiberContext| {
+                    inner.sleepFor(1)
+                    __builtin_atomicAdd(n, 1, MemoryOrder.relaxed)
+                })
+            }
+        })
+    }
+    rt.wait()
+    expectEq(t, count, 100)
+}
+
+fn runtimeShutdownCancels(t: *T) {
+    local cleaned: i64 = 0
+    local n := &cleaned
+    local start := nowMs()
+    {
+        local rt := Runtime(2)
+        for i in 0..20 {
+            rt.spawn(move |ctx: *FiberContext| {
+                ctx.sleepFor(60000)
+                __builtin_atomicAdd(n, 1, MemoryOrder.relaxed)
+            })
+        }
+        sleepMs(20)
+    }                                                    // dropped: cancels and waits
+    expectTrue(t, nowMs() - start < 5000)
+    expectEq(t, cleaned, 20)
+}
+
+fn runtimeBlockOn(t: *T) {
+    local rt := Runtime(2)
+    local text := String()
+    expectTrue(t, rt.blockOn(|ctx: *FiberContext| {
+        ctx.sleepFor(2)
+        text.append("done")
+    }))
+    expectEqStr(t, text.asStr(), "done")
+}
+
+fn sharedChannelAcrossThreads(t: *T) {
+    local jobs := SharedChannel<i64>(8)
+    local sum: i64 = 0
+    local rt := Runtime(4)
+    local (ch, s) = (&jobs, &sum)
+    for i in 0 as usize..2 {
+        rt.spawnOn(i, move |ctx: *FiberContext| {
+            for k in 1..=5000 { ch.send(ctx, k as i64) }
+        })
+    }
+    for i in 2 as usize..4 {
+        for k in 0..3 {
+            rt.spawnOn(i, move |ctx: *FiberContext| {
+                while true {
+                    local v := ch.recv(ctx)
+                    if v.isNone() { break }
+                    if __builtin_atomicAdd(s, v.unwrap(), MemoryOrder.seqCst) < 0 { break }
+                    if __builtin_atomicLoad(s, MemoryOrder.seqCst) == 25005000 { ch.close() }
+                }
+            })
+        }
+    }
+    rt.wait()
+    expectEq(t, sum, 25005000)
+    expectTrue(t, jobs.senders.head == nil && jobs.receivers.head == nil)
+}
+
+fn sharedChannelInterrupted(t: *T) {
+    local ch := SharedChannel<String>(1)
+    local ctx := FiberContext()
+    local (none, kept) = (false, false)
+    ctx.spawn(|| {
+        ctx.timeout(5, || { none = ch.recv(&ctx).isNone() })
+        expectTrue(t, ch.receivers.head == nil)
+        ch.trySend(String("a"))
+        ctx.timeout(5, || { kept = ch.send(&ctx, String("b")) })
+        expectTrue(t, ch.senders.head == nil)
+    })
+    ctx.run()
+    expectTrue(t, none && !kept)
+    expectEq(t, ch.length() as i64, 1)
+}
+
+/// Values sent while receivers give up at the same moment must not get lost.
+fn sharedChannelInterruptRace(t: *T) {
+    local pipe := SharedChannel<i64>(UNBOUNDED)
+    local got: i64 = 0
+    local rt := Runtime(2)
+    local (ch, n) = (&pipe, &got)
+    rt.spawnOn(0, move |ctx: *FiberContext| {
+        for i in 0..400 {
+            ch.trySend(1)
+            if i % 4 == 0 { ctx.sleepFor(1) }
+        }
+        ch.close()
+    })
+    rt.spawnOn(1, move |ctx: *FiberContext| {
+        while true {
+            local v := 0 as i64
+            ctx.timeout(1, || { v = ch.recv(ctx).unwrapOr(0) })
+            *n += v
+            if v == 0 && ch.queue.closed && ch.length() == 0 { break }
+        }
+    })
+    rt.wait()
+    expectEq(t, got, 400)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "blocking lets the other fibers run", blockingLetsOthersRun)
+    test(&s, "blocking is not cut short by a timeout", blockingIsNotCut)
+    test(&s, "500 blocking calls", manyBlockingCalls)
+    test(&s, "postRemote from two threads", postRemoteFromThreads)
+    test(&s, "stop from another thread, then shutdown", stopFromThread)
+    test(&s, "Runtime runs tasks on its threads", runtimeRunsOnThreads)
+    test(&s, "Runtime tasks start tasks", runtimeSpawnsFromTasks)
+    test(&s, "Runtime cancels on drop", runtimeShutdownCancels)
+    test(&s, "Runtime.blockOn", runtimeBlockOn)
+    test(&s, "SharedChannel between threads", sharedChannelAcrossThreads)
+    test(&s, "SharedChannel: interrupted waits leave nothing", sharedChannelInterrupted)
+    test(&s, "SharedChannel: giving up loses no value", sharedChannelInterruptRace)
+    return suiteRun(&s)
+}

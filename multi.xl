@@ -1,0 +1,154 @@
+// Runtime: one FiberContext on each of several OS threads (tokio's multi-thread runtime; asio with a context per thread).
+//
+//     local rt := Runtime(0)                                  // a thread per CPU
+//     rt.spawn(|ctx: *FiberContext| { ... ctx.sleepFor(10) ... })
+//     rt.wait()
+//
+// A task stays on the thread it was started on, so the primitives of its context need no locks. Tasks of different threads talk over
+// SharedChannel, `FiberContext.postRemote` and atomics.
+from "std" import Mutex, Cond, mutexLock, mutexUnlock, condWait, condBroadcast, Thread, threadStart, threadValid, threadJoin
+from "std" import cpuCount, panic
+from "std/collections/vec" import Vec
+from "std/mem/mem" import currentAllocator
+from "runtime" import FiberContext, Job
+
+/// One OS thread and the context it drives.
+class Worker {
+    ctx: FiberContext
+    thread: Thread
+    cancel: Job
+
+    fn init(self) { self.ctx = FiberContext() }
+}
+
+fn workerMain(p: *void) { (p as *Worker).ctx.run() }
+
+fn cancelTasks(p: *void) { (p as *Worker).ctx.cancelAll() }
+
+/// A task on its way to its thread.
+class Launch<F> {
+    job: Job
+    rt: *Runtime
+    ctx: *FiberContext
+    done: *bool                 // set when the task is over, for `blockOn`; or nil
+    f: F
+
+    fn init(self, rt: *Runtime, ctx: *FiberContext, done: *bool, f: F) {
+        local run: fn(*void) = launch<F>
+        self.job = Job { run: run, arg: self as *void, next: nil }
+        self.rt = rt
+        self.ctx = ctx
+        self.done = done
+        __builtin_write(&self.f, f)
+    }
+}
+
+fn launch<F>(p: *void) {
+    local l := p as *Launch<F>
+    local (rt, ctx, done) = (l.rt, l.ctx, l.done)
+    local f: F = __builtin_read(&l.f)
+    currentAllocator.free(p)
+    local task := ctx.spawn(move || {
+        if !ctx.cancelled() { f(ctx) }
+        rt.taskOver(done)
+    })
+    task.fiber.always = true            // a task cancelled before its start has to be counted too
+}
+
+export class Runtime {
+    workers: Vec<*Worker>
+    turn: usize                 // of the next `spawn`
+    live: usize                 // tasks started with `spawn` and not over
+    lock: Mutex
+    over: Cond                  // `live` became 0, or the task of a `blockOn` is over
+    running: bool
+
+    /// Starts `threads` OS threads, one per CPU when 0.
+    fn init(self, threads: usize) {
+        self.workers = Vec<*Worker>()
+        self.running = true
+        for i in 0..(threads == 0 ? cpuCount() as usize : threads) {
+            local w := new Worker()
+            w.ctx.hold()
+            w.thread = threadStart(workerMain, w as *void)
+            if !threadValid(w.thread) { panic("xl-fiber: cannot start a Runtime thread") }
+            self.workers.push(w)
+        }
+    }
+
+    /// `shutdown`, unless `wait` or `shutdown` was called before.
+    fn drop(self) {
+        self.shutdown()
+        for w in self.workers { delete *w }
+    }
+
+    fn nextThread(self) -> usize {
+        return __builtin_atomicAdd(&self.turn, 1, MemoryOrder.relaxed) % self.workers.length()
+    }
+
+    fn threadCount(self) -> usize { return self.workers.length() }
+
+    /// The context of thread `i`, for `postRemote`.
+    fn context(self, i: usize) -> *FiberContext { return &(*self.workers.get(i)).ctx }
+
+    /// Blocks the calling OS thread until every task started with `spawn` is over, then ends the threads. Tasks these started on
+    /// their own context are run to their end too. Not to be called from a task.
+    fn wait(self) {
+        if !self.running { return }
+        mutexLock(&self.lock)
+        while __builtin_atomicLoad(&self.live, MemoryOrder.seqCst) != 0 { condWait(&self.over, &self.lock) }
+        mutexUnlock(&self.lock)
+        self.running = false
+        for w in self.workers { (*w).ctx.release() }
+        for w in self.workers { threadJoin((*w).thread) }
+    }
+
+    /// Cancels every task, then `wait`.
+    fn shutdown(self) {
+        if !self.running { return }
+        for w in self.workers {
+            (*w).cancel = Job { run: cancelTasks, arg: *w as *void, next: nil }
+            (*w).ctx.submit(&(*w).cancel)
+        }
+        self.wait()
+    }
+
+    fn taskOver(self, done: *bool) {
+        mutexLock(&self.lock)
+        local left := __builtin_atomicAdd(&self.live, ~(0 as usize), MemoryOrder.seqCst) - 1
+        if done != nil { *done = true }
+        if left == 0 || done != nil { condBroadcast(&self.over) }
+        mutexUnlock(&self.lock)
+    }
+}
+
+impl Runtime {
+    /// Starts `f(ctx)` as a task on the threads in turn; `ctx` is the context it runs on. Callable from every thread, until `wait`
+    /// has returned.
+    fn spawn<F>(self: *Runtime, f: F) { self.start(self.nextThread(), nil, f) }
+
+    /// `spawn` on thread `i`.
+    fn spawnOn<F>(self: *Runtime, i: usize, f: F) { self.start(i, nil, f) }
+
+    /// Runs `f(ctx)` as a task and blocks the calling OS thread until it is over; `f` may use the caller's variables. False when the
+    /// task was cancelled before it started. Not to be called from a task.
+    fn blockOn<F>(self: *Runtime, f: F) -> bool {
+        local (ran, done) = (false, false)
+        local (r, body) = (&ran, &f)
+        self.start(self.nextThread(), &done, move |ctx: *FiberContext| {
+            *r = true
+            (*body)(ctx)
+        })
+        mutexLock(&self.lock)
+        while !done { condWait(&self.over, &self.lock) }
+        mutexUnlock(&self.lock)
+        return ran
+    }
+
+    fn start<F>(self: *Runtime, i: usize, done: *bool, f: F) {
+        __builtin_atomicAdd(&self.live, 1, MemoryOrder.seqCst)
+        local ctx := self.context(i)
+        local l := new Launch<F>(self, ctx, done, f)
+        ctx.submit(&l.job)
+    }
+}

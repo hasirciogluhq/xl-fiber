@@ -1,0 +1,143 @@
+// SharedChannel<T>: a channel between fibers of different FiberContexts, each on its own OS thread. Within one context use Channel,
+// which needs no lock.
+from "std" import Mutex, mutexLock, mutexUnlock
+from "std/collections/option" import Option
+from "channel" import Channel
+from "fiber" import Wake
+from "runtime" import FiberContext, Signal
+
+/// A waiting fiber of some context, on its own stack.
+struct Parked { signal: Signal, prev: *Parked, next: *Parked, queued: bool }
+
+struct ParkedList { head: *Parked, tail: *Parked }
+
+impl ParkedList {
+    fn push(self: *ParkedList, p: *Parked) {
+        p.next = nil
+        p.prev = self.tail
+        if self.tail == nil { self.head = p } else { self.tail.next = p }
+        self.tail = p
+        p.queued = true
+    }
+
+    fn remove(self: *ParkedList, p: *Parked) {
+        if p.prev == nil { self.head = p.next } else { p.prev.next = p.next }
+        if p.next == nil { self.tail = p.prev } else { p.next.prev = p.prev }
+        p.queued = false
+    }
+
+    /// The first one, taken out; nil when nobody waits.
+    fn pop(self: *ParkedList) -> *Parked {
+        local p := self.head
+        if p != nil { self.remove(p) }
+        return p
+    }
+}
+
+/// Wakes a fiber taken from a list. Not under the lock, which the fiber takes next.
+fn wake(p: *Parked) {
+    if p != nil { p.signal.fire() }
+}
+
+/// A FIFO queue for any number of threads. Every method may be called from every thread; the ones that suspend take the caller's
+/// context. It must outlive its users.
+export class SharedChannel<T> {
+    lock: Mutex
+    queue: Channel<T>           // used for its buffer only: nobody waits on it
+    senders: ParkedList
+    receivers: ParkedList
+
+    /// A channel buffering up to `cap` values (at least 1); `UNBOUNDED` for no limit.
+    fn init(self, cap: usize) { self.queue = Channel<T>(nil, cap) }
+
+    /// Queues `v`, suspending while the channel is full. False (and `v` dropped) once the channel is closed, or when the wait was
+    /// interrupted.
+    fn send(self, ctx: *FiberContext, v: T) -> bool {
+        while true {
+            mutexLock(&self.lock)
+            if self.queue.closed || self.queue.len < self.queue.cap { return self.put(v) }
+            if !self.park(ctx, &self.senders) {
+                mutexLock(&self.lock)
+                return self.put(v)          // the room this fiber was woken for, if it was
+            }
+        }
+        return false
+    }
+
+    /// Queues `v` when there is room; false (and `v` dropped) otherwise. Never suspends: also for threads without a context.
+    fn trySend(self, v: T) -> bool {
+        mutexLock(&self.lock)
+        return self.put(v)
+    }
+
+    /// The oldest value, suspending while the channel is empty. None once it is closed and drained, or when the wait was
+    /// interrupted.
+    fn recv(self, ctx: *FiberContext) -> Option<T> {
+        while true {
+            mutexLock(&self.lock)
+            if self.queue.closed || self.queue.len > 0 { return self.get() }
+            if !self.park(ctx, &self.receivers) { return self.tryRecv() }
+        }
+        return Option.None
+    }
+
+    /// The oldest value if there is one now. Never suspends.
+    fn tryRecv(self) -> Option<T> {
+        mutexLock(&self.lock)
+        return self.get()
+    }
+
+    /// No more sends; receivers still drain what is buffered.
+    fn close(self) {
+        mutexLock(&self.lock)
+        self.queue.closed = true
+        while true {
+            local p := self.senders.pop()
+            if p == nil { p = self.receivers.pop() }
+            if p == nil { break }
+            wake(p)                         // it needs the lock only after its context has taken the signal
+        }
+        mutexUnlock(&self.lock)
+    }
+
+    fn length(self) -> usize {
+        mutexLock(&self.lock)
+        local n := self.queue.len
+        mutexUnlock(&self.lock)
+        return n
+    }
+
+    // put, get and park are entered with the lock held and leave it released.
+
+    fn put(self, v: T) -> bool {
+        local ok := self.queue.trySend(v)
+        local p: *Parked = ok ? self.receivers.pop() : nil
+        mutexUnlock(&self.lock)
+        wake(p)
+        return ok
+    }
+
+    fn get(self) -> Option<T> {
+        local v: Option<T> = self.queue.tryRecv()
+        local p: *Parked = v.isSome() ? self.senders.pop() : nil
+        mutexUnlock(&self.lock)
+        wake(p)
+        return v
+    }
+
+    /// Suspends on `list` until woken. False when the wait was interrupted.
+    fn park(self, ctx: *FiberContext, list: *ParkedList) -> bool {
+        local me := Parked { signal: Signal { }, prev: nil, next: nil, queued: false }
+        me.signal.prepare(ctx.running())
+        list.push(&me)
+        mutexUnlock(&self.lock)
+        if ctx.waitSignal(&me.signal) == Wake.Ready { return true }
+        mutexLock(&self.lock)
+        local waiting := me.queued
+        if waiting { list.remove(&me) }
+        mutexUnlock(&self.lock)
+        // Taken out by someone else: the signal is on its way to `me`, which has to stay until it is here.
+        if !waiting { ctx.shield(|| { ctx.waitSignal(&me.signal) }) }
+        return false
+    }
+}
