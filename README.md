@@ -34,7 +34,7 @@ function can suspend.
 xl pkg install github.com/hasirciogluhq/xl-fiber
 ```
 
-It needs the `Poller` of xl-std, which is in the releases after v1.7.0.
+It needs xl-std v1.8.0 or newer (`Poller`).
 
 ## Example
 
