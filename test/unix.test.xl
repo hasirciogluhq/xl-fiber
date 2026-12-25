@@ -1,0 +1,62 @@
+// Unix domain sockets. On systems without them (Windows) the calls return ERR_UNSUPPORTED and the tests end at once.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, format
+from "std/os/process" import id
+from "../src/runtime" import FiberContext
+from "../src/unix" import listenUnix, connectUnix, removeSocket, ERR_UNSUPPORTED
+from "../src/net" import ERR_ADDRESS
+
+/// A socket file name that no other test or run uses.
+fn pathFor(name: str) -> String { return format("/tmp/xl-fiber-unix-{}-{}.sock", id(), name) }
+
+fn echo(t: *T) {
+    local path := pathFor("echo")
+    local ctx := FiberContext()
+    local server := listenUnix(&ctx, path.clone())
+    if server.isErr() {
+        expectEq(t, server.unwrapErr() as i64, ERR_UNSUPPORTED as i64)     // the only failure allowed: no Unix sockets here
+        return
+    }
+    local l := server.unwrap()
+    local rt = &ctx
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        local line := s.readLine(80).unwrap().unwrap()
+        line.append("!")
+        expectEq(t, s.write(&line).unwrap() as i64, 6)
+    })
+    ctx.spawn(|| {
+        local c := connectUnix(rt, path.clone()).unwrap()
+        c.write(String("hello\n"))
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "hello!")
+        c.close()
+        expectTrue(t, !c.isOpen())
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+    l.close()
+    expectTrue(t, removeSocket(path.clone()))
+}
+
+fn failures(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        expectTrue(t, connectUnix(&ctx, pathFor("missing")).isErr())         // no socket file there
+        local long := String()
+        for i in 0..200 { long.push(b'a') }
+        local r := connectUnix(&ctx, long)
+        expectTrue(t, r.isErr())
+        local code := r.unwrapErr()
+        expectTrue(t, code == ERR_ADDRESS || code == ERR_UNSUPPORTED)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "an echo over a socket file", echo)
+    test(&s, "connecting to nothing, and a path that is too long", failures)
+    return suiteRun(&s)
+}

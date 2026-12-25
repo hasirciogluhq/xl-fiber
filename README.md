@@ -20,6 +20,7 @@ function can suspend.
 | `shared` | `SharedChannel<T>` between fibers of different threads |
 | `sync` | `Mutex`, `RwLock`, `Semaphore`, `Event`, `Notify`, `WaitGroup`, `Barrier`, `Interval` |
 | `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `TlsStream`, `TlsListener`, `UdpSocket`, `listenTcp`, `connectTcp`, `connectTls`, `listenTls`, `bindUdp` |
+| `unix` | `UnixListener`, `UnixStream` (the same reads and writes as `TcpStream`), `listenUnix`, `connectUnix`, `removeSocket`; Linux and macOS, `ERR_UNSUPPORTED` elsewhere |
 | `http` | `HttpServer`: the router of `std/http`, or one of your own, with a fiber for each connection |
 | `blocking` | `blocking(&ctx, f)` runs a call that blocks on a pool of OS threads |
 | `context`, `stack` | The context switch, in assembly for x86-64 (System V, Windows) and arm64, and pooled stacks with guard pages |
@@ -92,6 +93,9 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
   the handshake on the calling fiber, so accept in a loop and spawn a fiber for each connection.
 - A fiber that computes for long without waiting holds up its context; call `yieldNow` or use `blocking`.
 - On Windows only sockets are watched; pipes are retried every millisecond.
+- Unix sockets are not on Windows, nor on CPUs other than x86-64 and arm64. `listenUnix` does not remove a socket file left by an
+  earlier run (`removeSocket` does); `connectUnix` waits for the kernel's backlog on the `blocking` pool, so a timeout does not cut
+  that wait short.
 - A fiber's stack is 256 KiB and does not grow (`ctx.stackSize` changes it for new fibers).
 
 ## Contributing

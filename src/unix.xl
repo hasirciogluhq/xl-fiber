@@ -1,0 +1,185 @@
+// Unix domain sockets for fibers (tokio's UnixListener and UnixStream). They work on Linux (x86-64, arm64) and macOS; on other
+// systems and CPUs every call returns `ERR_UNSUPPORTED`.
+//
+// std/sys has no call that creates a Unix socket or gives it an address, so the four it lacks are declared here, with the
+// system call numbers std/sys uses for the same platforms. Accept, read, write, close and the non-blocking switch are std/sys's
+// and serve every socket. Connecting is a blocking call, so it runs on the `blocking` pool and a fiber does not wait for the
+// kernel's backlog in its thread.
+from "std" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/sys" import sysClose, sysSetNonBlocking, sysTcpSocket, sysUnlink
+from "blocking" import blocking
+from "runtime" import FiberContext
+from "net" import TcpStream, TcpListener, ERR_ADDRESS
+
+export define ERR_UNSUPPORTED = -1000010    // Unix domain sockets are not available on this system
+
+define AF_UNIX = 1
+define SOCK_STREAM = 1
+
+#if os == "macos"
+define UNIX_SUPPORTED = 1
+define UNIX_PATH_BYTES = 104                // sun_path, with its NUL
+define SYS_SOCKET = 97                      // XNU syscall numbers (https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master)
+define SYS_CONNECT = 98
+define SYS_BIND = 104
+define SYS_LISTEN = 106
+define SYS_SETSOCKOPT = 105
+define SOL_SOCKET_BSD = 65535
+define SO_NOSIGPIPE = 4130                  // see std/sys/sock.xl
+#elif os == "linux" && arch == "x86_64"
+define UNIX_SUPPORTED = 1
+define UNIX_PATH_BYTES = 108                // sun_path, with its NUL
+define SYS_SOCKET = 41                      // https://man7.org/linux/man-pages/man2/socket.2.html and the x86-64 table
+define SYS_CONNECT = 42
+define SYS_BIND = 49
+define SYS_LISTEN = 50
+#elif os == "linux" && arch == "aarch64"
+define UNIX_SUPPORTED = 1
+define UNIX_PATH_BYTES = 108
+define SYS_SOCKET = 198                     // the generic table of arm64
+define SYS_CONNECT = 203
+define SYS_BIND = 200
+define SYS_LISTEN = 201
+#else
+define UNIX_SUPPORTED = 0
+define UNIX_PATH_BYTES = 0
+define SYS_SOCKET = 0
+define SYS_CONNECT = 0
+define SYS_BIND = 0
+define SYS_LISTEN = 0
+#endif
+
+/// Fills the `sockaddr_un` of `path` into `addr`; its length, or 0 when the path is empty or too long.
+fn fillAddr(addr: *u8, path: *String) -> usize {
+    local n := path.length()
+    if n == 0 || n + 1 > UNIX_PATH_BYTES { return 0 }
+#if os == "macos"
+    addr[0] = (3 + n) as u8                 // sun_len
+    addr[1] = AF_UNIX as u8
+#else
+    addr[0] = AF_UNIX as u8                 // sa_family, little-endian u16
+    addr[1] = 0
+#endif
+    for i in 0..n { addr[2 + i] = path.at(i) }
+    addr[2 + n] = 0
+    return 3 + n
+}
+
+/// A new Unix stream socket, or a negative error. Its SIGPIPE is ignored: on macOS per socket, on Linux the first socket of the
+/// process does it (std/sys/sock.xl), which is why a probe TCP socket is made there.
+fn newSocket() -> i32 {
+#if os == "macos"
+    local fd := syscall(SYS_SOCKET, AF_UNIX, SOCK_STREAM, 0) as i32
+    if fd >= 0 {
+        local one: i32 = 1
+        syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_BSD, SO_NOSIGPIPE, &one, 4)
+    }
+    return fd
+#elif os == "linux"
+    local probe := sysTcpSocket(false)
+    if probe >= 0 { sysClose(probe) }
+    return syscall(SYS_SOCKET, AF_UNIX, SOCK_STREAM, 0) as i32
+#else
+    return -1
+#endif
+}
+
+/// The bind, listen and connect calls: 0, or a negative error.
+fn bindTo(fd: i32, addr: *u8, n: usize) -> i32 {
+#if os == "macos" || os == "linux"
+    return syscall(SYS_BIND, fd, addr, n) as i32
+#else
+    return -1
+#endif
+}
+
+fn listenOn(fd: i32) -> i32 {
+#if os == "macos" || os == "linux"
+    return syscall(SYS_LISTEN, fd, 128) as i32
+#else
+    return -1
+#endif
+}
+
+fn connectTo(fd: i32, addr: *u8, n: usize) -> i32 {
+#if os == "macos" || os == "linux"
+    return syscall(SYS_CONNECT, fd, addr, n) as i32
+#else
+    return -1
+#endif
+}
+
+/// A Unix socket that accepts connections, as the `TcpListener` it wraps.
+export class UnixListener {
+    tcp: TcpListener
+
+    fn init(self, tcp: TcpListener) { self.tcp = tcp }
+
+    /// The next connection, suspending until there is one.
+    fn accept(self) -> Result<UnixStream, i32> {
+        switch self.tcp.accept() {
+            case Result.Ok(s) { return Result.Ok(UnixStream(s)) }
+            case Result.Err(code) { return Result.Err(code) }
+        }
+    }
+
+    fn close(self) { self.tcp.close() }
+}
+
+/// A connection over a Unix socket: the same reads and writes as `TcpStream`, and the same errors.
+export class UnixStream {
+    tcp: TcpStream
+
+    fn init(self, tcp: TcpStream) { self.tcp = tcp }
+
+    fn read(self, out: *String, max: usize) -> Result<usize, i32> { return self.tcp.read(out, max) }
+    fn readExact(self, out: *String, n: usize) -> Result<usize, i32> { return self.tcp.readExact(out, n) }
+    fn readLine(self, max: usize) -> Result<Option<String>, i32> { return self.tcp.readLine(max) }
+    fn readAll(self, out: *String) -> Result<usize, i32> { return self.tcp.readAll(out) }
+    fn write(self, data: *String) -> Result<usize, i32> { return self.tcp.write(data) }
+    fn write(self, data: String) -> Result<usize, i32> { return self.tcp.write(&data) }
+    fn close(self) { self.tcp.close() }
+    fn isOpen(self) -> bool { return self.tcp.isOpen() }
+}
+
+/// Listens on the socket file `path`, which must not exist yet: remove a file left by an earlier run first (`removeSocket`).
+export fn listenUnix(ctx: *FiberContext, path: String) -> Result<UnixListener, i32> {
+    if UNIX_SUPPORTED == 0 { return Result.Err(ERR_UNSUPPORTED) }
+    local addr: [u8; 110] = [0; 110]
+    local n := fillAddr(&addr[0], &path)
+    if n == 0 { return Result.Err(ERR_ADDRESS) }
+    local fd := newSocket()
+    if fd < 0 { return Result.Err(fd) }
+    local r := bindTo(fd, &addr[0], n)
+    if r == 0 { r = listenOn(fd) }
+    if r != 0 || !sysSetNonBlocking(fd, true) {
+        sysClose(fd)
+        return Result.Err(r != 0 ? r : -1)
+    }
+    return Result.Ok(UnixListener(TcpListener(ctx, fd)))
+}
+
+/// Connects to the socket file `path` of a listening process.
+export fn connectUnix(ctx: *FiberContext, path: String) -> Result<UnixStream, i32> {
+    if UNIX_SUPPORTED == 0 { return Result.Err(ERR_UNSUPPORTED) }
+    local addr: [u8; 110] = [0; 110]
+    local n := fillAddr(&addr[0], &path)
+    if n == 0 { return Result.Err(ERR_ADDRESS) }
+    local fd := newSocket()
+    if fd < 0 { return Result.Err(fd) }
+    local s := TcpStream(ctx, fd)                       // closes the descriptor on every failure below
+    local r: i32 = 0
+    local at := &addr[0]
+    blocking(ctx, || { r = connectTo(fd, at, n) })
+    if r != 0 { return Result.Err(r) }
+    if !sysSetNonBlocking(fd, true) { return Result.Err(-1) }
+    return Result.Ok(UnixStream(s))
+}
+
+/// Removes the socket file `path` (after the listener is closed). False when the file cannot be removed.
+export fn removeSocket(path: String) -> bool {
+    if UNIX_SUPPORTED == 0 { return false }
+    return sysUnlink(path.cstr()) == 0
+}
