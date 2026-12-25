@@ -11,8 +11,10 @@ from "std/collections/result" import Result
 from "std/sys" import sysTcpSocket, sysUdpSocket, sysListen, sysConnect, sysTcpAccept, sysLocalAddr, sysPeerAddr, sysRead, sysWrite
 from "std/sys" import sysClose, sysSetNonBlocking, sysWouldBlock, sysSocketError, sysShutdownWrite, sysBind, sysSendTo, sysRecvFrom
 from "blocking" import blocking
-from "fiber" import Fiber, ERR_CLOSED
+from "fiber" import Fiber, ERR_CLOSED, ERR_CANCELLED, ERR_TIMED_OUT
 from "runtime" import FiberContext
+from "channel" import Channel, UNBOUNDED
+from "group" import TaskGroup
 
 export define ERR_END = -1000004            // the peer ended the stream before all that was asked for came
 export define ERR_TOO_LONG = -1000005       // no line end within the limit
@@ -262,7 +264,71 @@ export fn listenTcp(ctx: *FiberContext, address: String, port: u16) -> Result<Tc
     return Result.Ok(TcpListener(ctx, fd))
 }
 
-/// Connects to `host`, a name or an IP address, trying its addresses in turn. Put it in `ctx.timeout` to bound how long that takes
+/// The delay before the next connection attempt while one is still pending (RFC 8305, section 5).
+define ATTEMPT_DELAY_MS = 250
+
+/// What the attempts of one `connectTcp` share. It lives on the stack of that call, which returns after every attempt has ended.
+struct Race {
+    won: i64                // index of the attempt that connected, -1 while none did
+    fd: i32                 // the socket of that attempt
+    lastError: i32
+    done: *Channel<i64>     // an attempt's index when it ends, or -(generation + 1) for a timer
+}
+
+/// Connects to `ip` for attempt `index`. The first attempt that connects wins and keeps its socket; the others close theirs.
+fn attempt(ctx: *FiberContext, ip: IpAddr, port: u16, race: *Race, index: usize) {
+    local fd := sysTcpSocket(ip.v6)
+    local r: i32 = fd
+    if fd >= 0 {
+        local s := TcpStream(ctx, fd)           // closes the descriptor unless it wins
+        sysSetNonBlocking(fd, true)
+        r = sysConnect(fd, &ip, port)
+        if sysWouldBlock(r as i64) {
+            r = s.sock.await(true)              // interrupted when the group is cancelled: a loss
+            if r == 0 { r = sysSocketError(fd) }
+        }
+        if r == 0 && race.won < 0 {
+            race.won = index as i64
+            race.fd = fd
+            s.sock.fd = -1
+        }
+    }
+    if r != 0 { race.lastError = r }
+    race.done.send(index as i64)
+}
+
+/// Waits `ATTEMPT_DELAY_MS`, then tells the connecting loop that the attempt of `gen - 1` has had its time.
+fn ticker(ctx: *FiberContext, done: *Channel<i64>, gen: i64) {
+    ctx.sleepFor(ATTEMPT_DELAY_MS)
+    done.send(-(gen + 1))
+}
+
+/// RFC 8305, section 4: the addresses alternate between the families, IPv6 first.
+fn interleave(addrs: Vec<IpAddr>) -> Vec<IpAddr> {
+    local v6 := Vec<IpAddr>()
+    local v4 := Vec<IpAddr>()
+    for ip in addrs {
+        if ip.v6 { v6.push(*ip) } else { v4.push(*ip) }
+    }
+    local out := Vec<IpAddr>()
+    local i: usize = 0
+    local j: usize = 0
+    while i < v6.length() || j < v4.length() {
+        if i < v6.length() {
+            out.push(*v6.get(i))
+            i++
+        }
+        if j < v4.length() {
+            out.push(*v4.get(j))
+            j++
+        }
+    }
+    return out
+}
+
+/// Connects to `host`, a name or an IP address, with the attempts of RFC 8305 (Happy Eyeballs): the addresses are tried alternately by
+/// family, a new attempt starts every 250 ms while one is pending and at once when one fails. The first connection that succeeds is
+/// returned, and the other attempts are cancelled and their sockets closed. Put it in `ctx.timeout` to bound how long that takes
 /// (a name is looked up on another thread, and that part is not cut short).
 export fn connectTcp(ctx: *FiberContext, host: String, port: u16) -> Result<TcpStream, i32> {
     local addrs := Vec<IpAddr>()
@@ -272,25 +338,43 @@ export fn connectTcp(ctx: *FiberContext, host: String, port: u16) -> Result<TcpS
     } else {
         blocking(ctx, || { addrs = dnsResolve(&host) })
     }
-    local failure: i32 = ERR_NOT_FOUND
-    for ip in addrs {
-        local fd := sysTcpSocket(ip.v6)
-        if fd < 0 {
-            failure = fd
-            continue
+    if addrs.length() == 0 { return Result.Err(ERR_NOT_FOUND) }
+    local order := interleave(addrs)
+    local total := order.length()
+    local done := Channel<i64>(ctx, UNBOUNDED)
+    local race := Race { won: -1, fd: -1, lastError: ERR_NOT_FOUND, done: &done }
+    local group := TaskGroup(ctx)                 // its tasks end before this function returns
+    local started: usize = 0
+    local failed: usize = 0
+    startAttempt(&group, ctx, *order.get(0), port, &race, 0)
+    started = 1
+    while race.won < 0 && failed < total {
+        local msg := done.recv()
+        if msg.isNone() { return Result.Err(ctx.cancelled() ? ERR_CANCELLED : ERR_TIMED_OUT) }
+        local v := msg.unwrap()
+        if v < 0 {
+            // The timer of the last attempt started: the next one starts, unless a later one already did.
+            if -v - 1 == started as i64 && started < total {
+                startAttempt(&group, ctx, *order.get(started), port, &race, started)
+                started++
+            }
+        } else {
+            failed++
+            if started < total {
+                startAttempt(&group, ctx, *order.get(started), port, &race, started)
+                started++
+            }
         }
-        local s := TcpStream(ctx, fd)
-        sysSetNonBlocking(fd, true)
-        local r := sysConnect(fd, ip, port)
-        if sysWouldBlock(r as i64) {
-            r = s.sock.await(true)
-            if r != 0 { return Result.Err(r) }          // interrupted: the other addresses are not tried either
-            r = sysSocketError(fd)
-        }
-        if r == 0 { return Result.Ok(s) }
-        failure = r
     }
-    return Result.Err(failure)
+    if race.won >= 0 { return Result.Ok(TcpStream(ctx, race.fd)) }
+    return Result.Err(race.lastError)
+}
+
+/// Starts the attempt at `index` and the timer that lets the one after it start.
+fn startAttempt(group: *TaskGroup, ctx: *FiberContext, ip: IpAddr, port: u16, race: *Race, index: usize) {
+    local at := index
+    group.spawn(move || { attempt(ctx, ip, port, race, at) })
+    group.spawn(move || { ticker(ctx, race.done, at as i64 + 1) })
 }
 
 /// The TLS layer's transport and state. It lives on the heap, because the TLS layer keeps the address of its transport. Reads and

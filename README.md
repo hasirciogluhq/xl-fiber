@@ -19,7 +19,7 @@ function can suspend.
 | `channel` | `Channel<T>` (bounded or `UNBOUNDED`), `Oneshot<T>`, `Broadcast<T>`, `Watch<T>` |
 | `shared` | `SharedChannel<T>` between fibers of different threads |
 | `sync` | `Mutex`, `RwLock`, `Semaphore`, `Event`, `Notify`, `WaitGroup`, `Barrier`, `Interval` |
-| `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `TlsStream`, `TlsListener`, `UdpSocket`, `listenTcp`, `connectTcp`, `connectTls`, `listenTls`, `bindUdp` |
+| `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `TlsStream`, `TlsListener`, `UdpSocket`, `listenTcp`, `connectTcp` (Happy Eyeballs), `connectTls`, `listenTls`, `bindUdp` |
 | `unix` | `UnixListener`, `UnixStream` (the same reads and writes as `TcpStream`), `listenUnix`, `connectUnix`, `removeSocket`; Linux and macOS, `ERR_UNSUPPORTED` elsewhere |
 | `http` | `HttpServer`: the router of `std/http`, or one of your own, with a fiber for each connection |
 | `blocking` | `blocking(&ctx, f)` runs a call that blocks on a pool of OS threads |
@@ -87,7 +87,8 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 - A task stays on the thread it was started on: `Runtime` hands tasks out in turn and does not move them later.
 - The objects of `channel`, `sync`, `future` and `group` belong to one `FiberContext`. Only `SharedChannel`, `postRemote`
   and `stop` cross threads.
-- `connectTcp` tries the addresses of a name one after the other, and a timeout does not cut the DNS lookup short.
+- `connectTcp` follows RFC 8305 (Happy Eyeballs): a new attempt every 250 ms while one is pending. A timeout does not cut the DNS
+  lookup short.
 - TLS on fibers (`connectTls`, `listenTls`) verifies the certificate chain and the host name against the system roots. A
   cancellation or timeout that interrupts a TLS record breaks that stream (`ERR_TLS` from then on). A server's `accept` runs
   the handshake on the calling fiber, so accept in a loop and spawn a fiber for each connection.
