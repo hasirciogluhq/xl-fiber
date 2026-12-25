@@ -1,4 +1,4 @@
-# New xl / xlc features (xlc 1.0.0-rc.11, std 1.4.1)
+# New xl / xlc features (xlc 1.0.0-rc.18, std after 1.7.0)
 
 Verified in this project. Short notes only.
 
@@ -26,7 +26,10 @@ Verified in this project. Short notes only.
 - `move || { … }`: capture by value. Pass shared state as pointers: `local (rt, out) = (&ctx, &buf[0])`.
 - Taken as a generic `F` and called as `f()`; moved with `__builtin_write(p as *F, f)` / `__builtin_read(p as *F)`.
 - `local g: fn(*void) = generic<F>`: function pointer to a generic instance.
-- A closure that captures another generic closure and calls it fails (`__closureN has no method f`).
+- A closure may capture another generic closure and call it (rc.18).
+- `move` cannot capture a value that needs drop (E0774): put it on the heap and capture the pointer.
+- The type arguments of a generic method are all inferred or all written; `call<T, F>` cannot be given only `T`. Put `T` on a class
+  and `F` on its method, as `Future<T>.spawn(f)` does.
 - A closure made inside another closure captures the outer closure's environment. If it outlives the outer one
   (posted, spawned), it dangles: use `local p := &x` then `move || { *p … }`.
 - **Bug:** a generic function that takes a closure fails (`__closureN has no field x`) when it is reached through a
@@ -38,10 +41,11 @@ Verified in this project. Short notes only.
   The x86 template is Intel syntax. No string concatenation in the template: use one literal with `\n`.
 - `__builtin_atomicLoad/Store/Cas/Add/Xchg(p, …, MemoryOrder.acquire)`.
 - `sizeOf(T)`, `alignOf(T)`, `syscall(nr, …)` (returns -errno).
-- **std bugs:** `sysPipe(fds, true)` leaves macOS pipes blocking, and `sysPipe` returns -1 under Windows/Wine (a direct
-  `CreatePipe` works). Use xl-fiber's `openPipe(fds)`.
-- Windows `sysRead` / `sysWrite` map every error to -1 (no errno). The std poller (WSAPoll) watches sockets only and returns
-  at once on an empty set.
+- A plain `struct` may be laid out in another field order. One the OS reads needs `@repr(c)`.
+- Methods that an `impl` in another module adds to a type are not found on it; keep them in the module of the type.
+- The x86-64 assembler of rc.18 has no SSE operands. A function that contains a `try` saves xmm6-xmm15 on Windows, entered or not.
+- Entering a `try` puts a record on a list of the whole process: never leave a stack for good from inside one.
+- E0767 refuses the address of a local that a callee stores in a global, also when the function waits until it is taken back.
 - `@library("kernel32") declare fn …` works in packages too, not just std.
 - Win64 asm: `qword ptr gs:[8]` reaches the TIB.
 

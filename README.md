@@ -5,17 +5,28 @@ It plays the role tokio plays for Rust or boost::asio for C++.
 
 > xl-fiber is an independent third-party library, not affiliated with the official xlang project.
 
+A fiber has its own stack, so code that waits is written like code that blocks: there is no `async` or `await`, and any
+function can suspend.
+
 ## Features
 
-- **Context switching** in hand-written asm for aarch64, x86_64 System V and Win64.
-- **FiberContext**, an `io_context`-style scheduler: `run`, `runOne`, `runFor`, `runUntil`, `poll`, `pollOne`, `stop`, `restart`.
-- **Tasks**: `spawn`, `post` and `dispatch`, with `Task.join()` and `Task.done()`.
-- **Timers**: `sleepFor` and `sleepUntil`, backed by a min-heap.
-- **Async I/O**: `read`, `write`, `waitReadable` and `waitWritable` over kqueue, epoll or WSAPoll.
-- **Channels**: a bounded `Channel<T>` with `send`, `recv` and `close`.
-- **Pooled stacks** with guard pages, so finished fibers are recycled.
+| Module | What it has |
+|---|---|
+| `runtime` | `FiberContext`, a single-threaded scheduler and I/O reactor: `spawn`, `run`, `runFor`, `poll`, `stop`, `shutdown`; `sleepFor`, `yieldNow`, `read`, `write`; `timeout`, `shield`, `select`; `postRemote` from other threads |
+| `multi` | `Runtime(threads)`, a context on each of several OS threads: `spawn`, `spawnOn`, `blockOn`, `wait`, `shutdown` |
+| `group` | `TaskGroup`: tasks that are waited for and cancelled together, and never outlive the group |
+| `future` | `Future<T>`: a task with a result |
+| `channel` | `Channel<T>` (bounded or `UNBOUNDED`), `Oneshot<T>`, `Broadcast<T>`, `Watch<T>` |
+| `shared` | `SharedChannel<T>` between fibers of different threads |
+| `sync` | `Mutex`, `RwLock`, `Semaphore`, `Event`, `Notify`, `WaitGroup`, `Barrier`, `Interval` |
+| `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `UdpSocket`, `listenTcp`, `connectTcp`, `bindUdp` |
+| `http` | `HttpServer`: the router of `std/http` with a fiber for each connection |
+| `blocking` | `blocking(&ctx, f)` runs a call that blocks on a pool of OS threads |
+| `context`, `stack` | The context switch, in assembly for x86-64 (System V, Windows) and arm64, and pooled stacks with guard pages |
 
-Tested on macOS (arm64, x86_64), Linux (aarch64, x86_64) and Windows x64.
+**Cancellation.** `Task.cancel()` ends the wait a task is in and every later one, so the task can clean up and return.
+`ctx.timeout(ms, f)` does the same to the waits inside `f`, and timeouts nest. An interrupted wait says so in its result:
+`false`, `None` or an error code. `ctx.shield(f)` puts both off for cleanup that has to wait.
 
 ## Install
 
@@ -23,12 +34,13 @@ Tested on macOS (arm64, x86_64), Linux (aarch64, x86_64) and Windows x64.
 xl pkg install github.com/hasirciogluhq/xl-fiber
 ```
 
+It needs the `Poller` of xl-std, which is in the releases after v1.7.0.
+
 ## Example
 
 ```xl
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
 from "github.com/hasirciogluhq/xl-fiber/channel" import Channel
-from "std/collections/option" import Option
 
 @entry fn main() -> i32 {
     local ctx := FiberContext()
@@ -39,28 +51,31 @@ from "std/collections/option" import Option
         ch.close()
     })
     ctx.spawn(|| {
-        while true {
-            switch ch.recv() {
-                case Option.Some(v) { total += v }
-                case Option.None { break }
-            }
-        }
+        for v in ch { total += v }
     })
     ctx.run()
     return 0
 }
 ```
 
-Import modules such as `runtime` and `channel` directly. Because of a compiler bug, generic functions that take
-closures fail when they are reached through `index`.
+More in `examples/`: `tour.xl` shows most pieces, `echo.xl` is a TCP server, `http.xl` an HTTP server on every CPU.
+
+Import modules such as `runtime` and `channel` directly. Because of a compiler bug, generic functions that take closures
+fail when they are reached through `index`.
+
+A closure made with `||` uses the variables of the function around it. When the fiber may outlive that function, or is
+started in a loop, use `move ||` and hand it pointers: `local rt := &ctx`.
 
 ## Development
 
 ```sh
-xl test                  # run test/*.test.xl
-xl run examples/context.xl
-xl check index.xl
+xl test                                        # build and run test/*.test.xl
+xl run examples/tour.xl
+test/run.sh <xlc> <xl-std/src> <xl-color>      # what CI runs: -O0 and -O2, and the examples
 ```
+
+CI runs on Linux (x86-64, arm64) and Windows (x86-64). The macOS runners are off for now, so the macOS code is only
+type-checked there.
 
 ## Releases
 
@@ -68,9 +83,14 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 
 ## Known limitations
 
-- A FiberContext is single-threaded. Cross-thread `post` is not supported yet.
-- I/O operations cannot be cancelled and have no timeouts yet.
-- On Windows, pipe I/O backs off by 1 ms instead of using IOCP.
+- A task stays on the thread it was started on: `Runtime` hands tasks out in turn and does not move them later.
+- The objects of `channel`, `sync`, `future` and `group` belong to one `FiberContext`. Only `SharedChannel`, `postRemote`
+  and `stop` cross threads.
+- `connectTcp` tries the addresses of a name one after the other, and a timeout does not cut the DNS lookup short.
+- There is no TLS on fibers yet: the TLS of xl-std blocks the thread.
+- A fiber that computes for long without waiting holds up its context; call `yieldNow` or use `blocking`.
+- On Windows only sockets are watched; pipes are retried every millisecond.
+- A fiber's stack is 256 KiB and does not grow (`ctx.stackSize` changes it for new fibers).
 
 ## Contributing
 
