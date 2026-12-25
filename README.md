@@ -71,7 +71,7 @@ started in a loop, use `move ||` and hand it pointers: `local rt := &ctx`.
 ```sh
 xl test                                        # build and run test/*.test.xl
 xl run examples/tour.xl
-test/run.sh <xlc> <xl-std/src> <xl-color>      # what CI runs: -O0 and -O2, and the examples
+test/run.sh                                    # what CI runs: -O0 and -O2, and the examples
 ```
 
 CI runs on Linux (x86-64, arm64) and Windows (x86-64). The macOS runners are off for now, so the macOS code is only
