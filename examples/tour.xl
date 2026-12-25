@@ -1,11 +1,11 @@
 // The main pieces in one program: `xl run examples/tour.xl`.
 from "std" import println
-from "../runtime" import FiberContext
-from "../channel" import Channel
-from "../future" import Future
-from "../group" import TaskGroup
-from "../multi" import Runtime
-from "../sync" import Event
+from "../src/runtime" import FiberContext
+from "../src/channel" import Channel
+from "../src/future" import Future
+from "../src/group" import TaskGroup
+from "../src/multi" import Runtime
+from "../src/sync" import Event
 
 @entry fn main() -> i32 {
     local ctx := FiberContext()

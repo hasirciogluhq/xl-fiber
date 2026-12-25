@@ -1,6 +1,6 @@
 // Smoke example: `xl run examples/hello.xl`.
 from "std" import format
-from "../index" import version, info, trace
+from "../src/index" import version, info, trace
 
 @entry fn main() -> i32 {
     info(format("xl-fiber {}", version()).asStr())

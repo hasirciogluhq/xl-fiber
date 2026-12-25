@@ -2,8 +2,8 @@
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
 from "std/collections/option" import Option
 from "std/sys" import sysClose
-from "../runtime" import FiberContext, Task, nowMs, openPipe
-from "../channel" import Channel
+from "../src/runtime" import FiberContext, Task, nowMs, openPipe
+from "../src/channel" import Channel
 
 // producer -> square -> sum, with small buffers so every stage blocks on the others many times.
 fn pipeline(t: *T) {

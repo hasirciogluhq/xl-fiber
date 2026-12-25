@@ -1,10 +1,10 @@
 // Cancellation, timeouts, shields and task groups.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
 from "std" import Vec
-from "../runtime" import FiberContext, Task, nowMs, openPipe
-from "../fiber" import ERR_CANCELLED, ERR_TIMED_OUT
-from "../channel" import Channel
-from "../group" import TaskGroup
+from "../src/runtime" import FiberContext, Task, nowMs, openPipe
+from "../src/fiber" import ERR_CANCELLED, ERR_TIMED_OUT
+from "../src/channel" import Channel
+from "../src/group" import TaskGroup
 from "std/sys" import sysClose
 
 fn cancelEndsWaits(t: *T) {

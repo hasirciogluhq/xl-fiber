@@ -1,6 +1,7 @@
 [package]
 name = "xl-fiber"
 description = "Asynchronous runtime for xlang: fibers, scheduling, timers and async I/O"
+root = "src"
 
 [dependencies]
 "github.com/hasirciogluhq/xl-color" = "v0.1.3"

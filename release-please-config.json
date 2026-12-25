@@ -20,7 +20,7 @@
   "packages": {
     ".": {
       "package-name": "xl-fiber",
-      "extra-files": ["version.xl", "test/fiber.test.xl"]
+      "extra-files": ["src/version.xl", "test/fiber.test.xl"]
     }
   }
 }

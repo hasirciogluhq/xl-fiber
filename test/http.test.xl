@@ -1,11 +1,11 @@
 // The HTTP server on fibers: one thread, several threads, slow clients and shutdown.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
 from "std" import String, Engine, Context, format
-from "../runtime" import FiberContext, nowMs
-from "../fiber" import ERR_CLOSED
-from "../net" import TcpStream, listenTcp, connectTcp
-from "../http" import HttpServer, fiberContext
-from "../multi" import Runtime
+from "../src/runtime" import FiberContext, nowMs
+from "../src/fiber" import ERR_CLOSED
+from "../src/net" import TcpStream, listenTcp, connectTcp
+from "../src/http" import HttpServer, fiberContext
+from "../src/multi" import Runtime
 
 fn makeEngine(e: *Engine) {
     e.GET("/n/:id", fn(c: *Context) { c.String(200, format("id={};", c.Param("id")).asStr()) })

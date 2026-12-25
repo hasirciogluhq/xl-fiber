@@ -1,7 +1,7 @@
 // A TCP echo server, a fiber for each client: `xl run examples/echo.xl`, then `nc 127.0.0.1 7000`.
 from "std" import String, println
-from "../runtime" import FiberContext
-from "../net" import TcpStream, listenTcp
+from "../src/runtime" import FiberContext
+from "../src/net" import TcpStream, listenTcp
 
 @entry fn main() -> i32 {
     local ctx := FiberContext()

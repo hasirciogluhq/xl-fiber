@@ -2,11 +2,11 @@
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
 from "std" import String, Vec, threadId, threadStart, threadJoin
 from "std/sys" import Poller
-from "../runtime" import FiberContext, nowMs
-from "../channel" import UNBOUNDED
-from "../blocking" import blocking
-from "../shared" import SharedChannel
-from "../multi" import Runtime
+from "../src/runtime" import FiberContext, nowMs
+from "../src/channel" import UNBOUNDED
+from "../src/blocking" import blocking
+from "../src/shared" import SharedChannel
+from "../src/multi" import Runtime
 
 /// Blocks the OS thread.
 fn sleepMs(ms: i32) {

@@ -1,7 +1,7 @@
 // Context switching: turn order, register-held locals across switches, deep recursion on a fiber stack.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
-from "../context" import Context
-from "../stack" import Stack
+from "../src/context" import Context
+from "../src/stack" import Stack
 
 fn interleave(t: *T) {
     local main := Context()
