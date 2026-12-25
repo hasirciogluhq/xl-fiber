@@ -1,6 +1,6 @@
 // Unit tests for the public surface.
 from "std" import Suite, T, suiteInit, test, suiteRun, expectEqStr
-from "../index" import version
+from "../src/index" import version
 
 fn versionString(t: *T) {
     expectEqStr(t, version(), "0.2.0") // x-release-please-version

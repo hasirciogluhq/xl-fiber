@@ -1,10 +1,10 @@
 // Channels, select and the synchronisation primitives between fibers of one context.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
 from "std" import Option, String
-from "../runtime" import FiberContext, nowMs
-from "../channel" import Channel, Oneshot, Broadcast, Watch, UNBOUNDED
-from "../sync" import Mutex, RwLock, Semaphore, Event, Notify, WaitGroup, Barrier, Interval
-from "../future" import Future
+from "../src/runtime" import FiberContext, nowMs
+from "../src/channel" import Channel, Oneshot, Broadcast, Watch, UNBOUNDED
+from "../src/sync" import Mutex, RwLock, Semaphore, Event, Notify, WaitGroup, Barrier, Interval
+from "../src/future" import Future
 
 fn channelBasics(t: *T) {
     local ctx := FiberContext()

@@ -1,9 +1,9 @@
 // Raw context switching, the layer fibers are built on: `xl run examples/context.xl`.
 // A generator closure runs on its own stack and hands main one Fibonacci number per switch.
 from "std" import format
-from "../context" import Context              // direct imports: see the `index` bug in new-xl-features.md
-from "../stack" import Stack
-from "../log" import info, trace
+from "../src/context" import Context              // direct imports: see the `index` bug in new-xl-features.md
+from "../src/stack" import Stack
+from "../src/log" import info, trace
 
 @entry fn main() -> i32 {
     local main := Context()

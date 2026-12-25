@@ -1,10 +1,10 @@
 // TCP and UDP on the loopback interface.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
 from "std" import String, Option, ipv4
-from "../runtime" import FiberContext, nowMs
-from "../fiber" import ERR_CLOSED, ERR_TIMED_OUT
-from "../net" import TcpStream, TcpListener, UdpSocket, listenTcp, connectTcp, bindUdp, ERR_END, ERR_TOO_LONG, ERR_ADDRESS
-from "../group" import TaskGroup
+from "../src/runtime" import FiberContext, nowMs
+from "../src/fiber" import ERR_CLOSED, ERR_TIMED_OUT
+from "../src/net" import TcpStream, TcpListener, UdpSocket, listenTcp, connectTcp, bindUdp, ERR_END, ERR_TOO_LONG, ERR_ADDRESS
+from "../src/group" import TaskGroup
 
 fn listenHere(ctx: *FiberContext) -> TcpListener { return listenTcp(ctx, String("127.0.0.1"), 0).unwrap() }
 

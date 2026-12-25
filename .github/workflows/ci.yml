@@ -29,7 +29,7 @@ jobs:
       runners: '["ubuntu-24.04"]'
       run: |
         for target in aarch64-apple-darwin x86_64-apple-darwin; do
-          for f in index.xl test/*.test.xl examples/*.xl; do
+          for f in src/index.xl test/*.test.xl examples/*.xl; do
             echo "$target $f"
             xl check --target "$target" "$f"
           done

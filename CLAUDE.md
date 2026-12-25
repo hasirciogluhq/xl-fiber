@@ -8,7 +8,7 @@ what **tokio** is to Rust, or **boost::asio** is to C++.
 1. **Independent project.** xl-fiber is not affiliated with the official xlang project. It is a third-party library.
 2. **Act like tokio.** Design the API, structure and conventions the way a mature async runtime crate would
    (tokio / boost::asio): runtime, executor, tasks, channels, timers, I/O reactor.
-3. **Library layout.** The package is defined by `xlang.toml` with `index.xl` as the public entry point.
+3. **Library layout.** The package is defined by `xlang.toml` with `src/index.xl` as the public entry point.
    Keep it a library — runnable code goes in `examples/`, tests go in `test/*.test.xl`.
 4. **Colored output uses xl-color.** Use `github.com/hasirciogluhq/xl-color` for all colored terminal output; do not
    hand-write ANSI escape codes. Add dependencies with `xl pkg install github.com/<user>/<repo>` (or `xl pkg add`).
@@ -32,7 +32,7 @@ Read only what you actually need from it.
 ```sh
 xl run examples/hello.xl   # run an example
 xl test                    # build and run test/*.test.xl
-xl check index.xl          # type-check the library
+xl check src/index.xl      # type-check the library
 xl pkg install             # fetch dependencies listed in xlang.toml
 ```
 
