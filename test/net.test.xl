@@ -214,6 +214,35 @@ fn datagrams(t: *T) {
     expectEqStr(t, echoed.asStr(), "one")
 }
 
+/// `localhost` has an address the server does not listen on (IPv6, when the host has one) and one it does: the connection goes to the
+/// second, whichever comes first. Then every address refuses, and the error says so.
+fn happyEyeballs(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    local (rt, port) = (&ctx, l.port())
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        s.write(String("v4\n"))
+    })
+    ctx.spawn(|| {
+        local c := connectTcp(rt, String("localhost"), port).unwrap()
+        expectEqStr(t, c.readLine(20).unwrap().unwrap().asStr(), "v4")
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+    local refused := FiberContext()
+    local closed := listenHere(&refused)
+    local gone = closed.port()
+    closed.close()
+    refused.spawn(|| {
+        local r := connectTcp(&refused, String("localhost"), gone)
+        expectTrue(t, r.isErr())
+        expectTrue(t, r.unwrapErr() < 0)
+    })
+    refused.run()
+    expectEq(t, refused.pending() as i64, 0)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -223,6 +252,7 @@ fn datagrams(t: *T) {
     test(&s, "full duplex", fullDuplex)
     test(&s, "timeouts and close", timeoutsAndClose)
     test(&s, "connect: refused, bad address, by name", connecting)
+    test(&s, "connect by name: the next address when one refuses", happyEyeballs)
     test(&s, "UDP", datagrams)
     return suiteRun(&s)
 }
