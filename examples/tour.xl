@@ -1,0 +1,67 @@
+// The main pieces in one program: `xl run examples/tour.xl`.
+from "std" import println
+from "../runtime" import FiberContext
+from "../channel" import Channel
+from "../future" import Future
+from "../group" import TaskGroup
+from "../multi" import Runtime
+from "../sync" import Event
+
+@entry fn main() -> i32 {
+    local ctx := FiberContext()
+
+    // a producer and a consumer over a channel
+    local numbers := Channel<i64>(&ctx, 4)
+    ctx.spawn(|| {
+        for i in 1..=100 { numbers.send(i) }
+        numbers.close()
+    })
+    ctx.spawn(|| {
+        local total: i64 = 0
+        for n in numbers { total += n }
+        println("sum of 1..100: {}", total)
+    })
+
+    // tasks with results, and a group that is waited for as one
+    ctx.spawn(|| {
+        local answer := Future<i64>(&ctx)
+        answer.spawn(|| {
+            ctx.sleepFor(5)
+            return 42 as i64
+        })
+        println("the answer: {}", answer.get().unwrap())
+
+        local done := 0
+        local group := TaskGroup(&ctx)
+        for i in 0..10 {
+            group.spawn(|| {
+                ctx.sleepFor(1)
+                done++
+            })
+        }
+        group.wait()
+        println("{} tasks of the group are done", done)
+
+        // a deadline for everything inside, and a wait for the first of two things
+        if !ctx.timeout(10, || { ctx.sleepFor(60000) }) { println("a minute was too long") }
+        local quit := Event(&ctx)
+        local jobs := Channel<i64>(&ctx, 1)
+        ctx.spawn(|| { quit.set() })
+        println("select: source {} was first", ctx.select([jobs.readable(), quit.source()]))
+    })
+    ctx.run()
+
+    // the same on several OS threads
+    local rt := Runtime(4)
+    local count: i64 = 0
+    local n := &count
+    for i in 0..1000 {
+        rt.spawn(move |c: *FiberContext| {
+            c.sleepFor(1)
+            __builtin_atomicAdd(n, 1, MemoryOrder.relaxed)
+        })
+    }
+    rt.wait()
+    println("{} tasks on {} threads", count, rt.threadCount())
+    return 0
+}

@@ -1,0 +1,108 @@
+// An HTTP/1.1 server with a fiber for each connection, on the router of std/http.
+//
+//     local engine := Engine()
+//     engine.GET("/", fn(c: *Context) { c.String(200, "hello") })
+//     local server := HttpServer(&ctx, &engine)
+//     ctx.spawn(|| { server.serve(&listener) })
+//
+// A handler runs on the fiber of its connection. `fiberContext(c)` is the FiberContext to sleep, connect or select with there; a
+// handler that blocks the OS thread holds up every connection of the context (see blocking.xl).
+from "std" import String, Engine, Context, HttpStream
+from "std/collections/result" import Result
+from "blocking" import blocking
+from "fiber" import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
+from "group" import TaskGroup
+from "net" import TcpListener, TcpStream
+from "runtime" import FiberContext
+from "sync" import Semaphore
+
+define CHUNK = 16384            // bytes handed to the engine at once
+define RETRY_MS = 10            // pause after a failed accept, such as "too many open files"
+
+/// One accepted connection.
+class HttpConnection {
+    ctx: *FiberContext
+    conn: TcpStream
+    timeoutMs: i64
+
+    fn init(self, ctx: *FiberContext, conn: TcpStream, timeoutMs: i64) {
+        self.ctx = ctx
+        self.conn = conn
+        self.timeoutMs = timeoutMs
+    }
+}
+
+impl HttpStream for HttpConnection {
+    fn read(self, into: *String) -> isize {
+        local got: isize = -1
+        self.ctx.timeout(self.timeoutMs, || {
+            local r := self.conn.read(into, CHUNK)
+            got = r.isOk() ? r.unwrap() as isize : r.unwrapErr() as isize
+        })
+        return got
+    }
+
+    fn write(self, data: *String) -> bool {
+        local ok := false
+        self.ctx.timeout(self.timeoutMs, || { ok = self.conn.write(data).isOk() })
+        return ok
+    }
+
+    fn remote(self) -> String {
+        local peer := self.conn.peer()
+        if peer.isNone() { return String() }
+        return peer.unwrap().0.toString()
+    }
+}
+
+/// The FiberContext a handler of an HttpServer runs on.
+export fn fiberContext(c: *Context) -> *FiberContext {
+    local stream := &c.stream as *void as **HttpConnection      // an interface value starts with the address of the object
+    return (*stream).ctx
+}
+
+export class HttpServer {
+    ctx: *FiberContext
+    engine: *Engine
+    timeoutMs: i64          // for each wait on a client: the next request, more of it, or room to send
+    maxConnections: usize   // beyond that, clients wait in the queue of the listening socket
+
+    fn init(self, ctx: *FiberContext, engine: *Engine) {
+        self.ctx = ctx
+        self.engine = engine
+        self.timeoutMs = 60000
+        self.maxConnections = 10000
+    }
+
+    /// Serves the connections of `listener` until it is closed or this task is interrupted; the code says which (`ERR_CLOSED`,
+    /// `ERR_CANCELLED`, `ERR_TIMED_OUT`). After a close, the requests under way are finished first, for at most `timeoutMs`; an
+    /// interruption ends them.
+    fn serve(self, listener: *TcpListener) -> i32 {
+        local group := TaskGroup(self.ctx)
+        local room := Semaphore(self.ctx, self.maxConnections)
+        while true {
+            if !room.acquire() { return ERR_CANCELLED }
+            local got := listener.accept()
+            if got.isErr() {
+                room.release()
+                local code := got.unwrapErr()
+                if code == ERR_CLOSED {
+                    self.ctx.timeout(self.timeoutMs, || { group.wait() })
+                    return code
+                }
+                if code == ERR_CANCELLED || code == ERR_TIMED_OUT { return code }
+                self.ctx.sleepFor(RETRY_MS)
+                continue
+            }
+            local c := new HttpConnection(self.ctx, got.unwrap(), self.timeoutMs)
+            local (engine, free) = (self.engine, &room)
+            local task := group.spawn(move || {
+                engine.ServeStream(*c)
+                delete c
+                free.release()
+            })
+            task.fiber.always = true            // cancelled before its start, it still has to close the connection
+        }
+        return ERR_CLOSED
+    }
+}
