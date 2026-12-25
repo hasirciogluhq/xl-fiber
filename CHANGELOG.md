@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/hasirciogluhq/xl-fiber/compare/v0.2.0...v0.2.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* keep the sources in src/ ([#8](https://github.com/hasirciogluhq/xl-fiber/issues/8)) ([bb20362](https://github.com/hasirciogluhq/xl-fiber/commit/bb20362171a7c972ade80ecd28a9ce831d524b83))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
