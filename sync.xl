@@ -1,0 +1,266 @@
+// Synchronisation between the fibers of one FiberContext (tokio::sync). Fibers of one context never run at the same time, so
+// these are only needed around code that suspends. They are fair: who has waited longest goes first.
+from "std" import panic
+from "fiber" import WaitList, Wake, Source
+from "runtime" import FiberContext, nowMs
+
+/// Mutual exclusion that is held across suspensions.
+export class Mutex {
+    ctx: *FiberContext
+    held: bool
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext) { self.ctx = ctx }
+
+    /// Takes the lock, suspending while another fiber has it. Neither a cancellation nor a timeout ends this wait, so the lock is
+    /// always held afterwards; `tryLockFor` is the one that gives up.
+    fn lock(self) {
+        if self.tryLock() { return }
+        self.ctx.running().shields++
+        self.ctx.waitOn(&self.waiters)          // `unlock` hands the lock over
+        self.ctx.running().shields--
+    }
+
+    fn tryLock(self) -> bool {
+        if self.held { return false }
+        self.held = true
+        return true
+    }
+
+    /// `lock` that gives up after `ms` milliseconds, or when the task is interrupted; false then.
+    fn tryLockFor(self, ms: i64) -> bool {
+        local got := self.tryLock()
+        if got { return true }
+        self.ctx.timeout(ms, || { got = self.ctx.waitOn(&self.waiters) == Wake.Ready })
+        return got
+    }
+
+    fn unlock(self) {
+        if !self.held { panic("xl-fiber: unlock of a Mutex that is not locked") }
+        if !self.waiters.wakeOne() { self.held = false }
+    }
+}
+
+impl Mutex {
+    /// Runs `f()` with the lock held.
+    fn with<F>(self: *Mutex, f: F) {
+        self.lock()
+        f()
+        self.unlock()
+    }
+}
+
+/// Many readers or one writer. A waiting writer goes before readers that come later, so writers are not starved.
+export class RwLock {
+    ctx: *FiberContext
+    readers: usize
+    writing: bool
+    waiters: WaitList           // `want` is 1 for a writer
+
+    fn init(self, ctx: *FiberContext) { self.ctx = ctx }
+
+    fn readLock(self) {
+        if !self.writing && self.waiters.isEmpty() { self.readers++ } else { self.enter(0) }
+    }
+
+    fn writeLock(self) {
+        if !self.writing && self.readers == 0 { self.writing = true } else { self.enter(1) }
+    }
+
+    fn readUnlock(self) {
+        if self.readers == 0 { panic("xl-fiber: readUnlock of a RwLock without readers") }
+        self.readers--
+        self.pass()
+    }
+
+    fn writeUnlock(self) {
+        if !self.writing { panic("xl-fiber: writeUnlock of a RwLock without a writer") }
+        self.writing = false
+        self.pass()
+    }
+
+    /// Waits without interruption, like `Mutex.lock`; `pass` counts this fiber in.
+    fn enter(self, want: usize) {
+        self.ctx.running().shields++
+        self.ctx.waitFor(&self.waiters, want)
+        self.ctx.running().shields--
+    }
+
+    fn pass(self) {
+        while !self.waiters.isEmpty() && !self.writing {
+            if self.waiters.head.want == 1 {
+                if self.readers > 0 { return }
+                self.writing = true
+            } else {
+                self.readers++
+            }
+            self.waiters.wakeOne()
+        }
+    }
+}
+
+/// A number of permits, to limit how many tasks do something at once.
+export class Semaphore {
+    ctx: *FiberContext
+    permits: usize
+    waiters: WaitList           // `want` is the permits asked for
+
+    fn init(self, ctx: *FiberContext, permits: usize) {
+        self.ctx = ctx
+        self.permits = permits
+    }
+
+    /// Takes `n` permits, suspending until there are enough. False, without a permit, when the wait was interrupted.
+    fn acquire(self, n: usize) -> bool {
+        if self.tryAcquire(n) { return true }
+        if self.ctx.waitFor(&self.waiters, n) == Wake.Ready { return true }     // `release` took the permits for us
+        self.serve()                                                            // those behind us may want fewer
+        return false
+    }
+
+    fn acquire(self) -> bool { return self.acquire(1) }
+
+    /// Takes `n` permits if they are there and nobody waits.
+    fn tryAcquire(self, n: usize) -> bool {
+        if self.permits < n || !self.waiters.isEmpty() { return false }
+        self.permits -= n
+        return true
+    }
+
+    fn release(self, n: usize) {
+        self.permits += n
+        self.serve()
+    }
+
+    fn release(self) { self.release(1) }
+
+    fn available(self) -> usize { return self.permits }
+
+    fn serve(self) {
+        while !self.waiters.isEmpty() && self.waiters.head.want <= self.permits {
+            self.permits -= self.waiters.head.want
+            self.waiters.wakeOne()
+        }
+    }
+}
+
+/// A flag to wait for: once `set`, every `wait` returns until `clear`.
+export class Event {
+    ctx: *FiberContext
+    on: bool
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext) { self.ctx = ctx }
+
+    fn set(self) {
+        self.on = true
+        self.waiters.wakeAll()
+    }
+    fn clear(self) { self.on = false }
+    fn isSet(self) -> bool { return self.on }
+
+    /// False when the wait was interrupted.
+    fn wait(self) -> bool {
+        return self.on || self.ctx.waitOn(&self.waiters) == Wake.Ready
+    }
+
+    fn source(self) -> Source { return Source { ready: eventOn, arg: self as *void, list: &self.waiters } }
+}
+
+fn eventOn(p: *void) -> bool { return (p as *Event).on }
+
+/// Wakes waiting fibers without a value. A `notifyOne` with nobody waiting is kept for the next `wait` (one, not more).
+export class Notify {
+    ctx: *FiberContext
+    kept: bool
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext) { self.ctx = ctx }
+
+    fn notifyOne(self) {
+        if !self.waiters.wakeOne() { self.kept = true }
+    }
+    fn notifyAll(self) { self.waiters.wakeAll() }
+
+    /// False when the wait was interrupted.
+    fn wait(self) -> bool {
+        if self.kept {
+            self.kept = false
+            return true
+        }
+        return self.ctx.waitOn(&self.waiters) == Wake.Ready
+    }
+}
+
+/// Counts work down to zero (Go's sync.WaitGroup). TaskGroup does this for tasks.
+export class WaitGroup {
+    ctx: *FiberContext
+    count: usize
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext) { self.ctx = ctx }
+
+    fn add(self, n: usize) { self.count += n }
+
+    fn done(self) {
+        if self.count == 0 { panic("xl-fiber: more done than add in a WaitGroup") }
+        self.count--
+        if self.count == 0 { self.waiters.wakeAll() }
+    }
+
+    /// Suspends until the count is zero. False when the wait was interrupted.
+    fn wait(self) -> bool {
+        while self.count > 0 {
+            if self.ctx.waitOn(&self.waiters) != Wake.Ready { return false }
+        }
+        return true
+    }
+}
+
+/// Lets `size` fibers meet: each waits until all have arrived. Reusable.
+export class Barrier {
+    ctx: *FiberContext
+    size: usize
+    arrived: usize
+    waiters: WaitList
+
+    fn init(self, ctx: *FiberContext, size: usize) {
+        self.ctx = ctx
+        self.size = size
+    }
+
+    /// True for exactly one of the fibers that met, the last to arrive. An interrupted fiber no longer counts as arrived.
+    fn wait(self) -> bool {
+        self.arrived++
+        if self.arrived >= self.size {
+            self.arrived = 0
+            self.waiters.wakeAll()
+            return true
+        }
+        if self.ctx.waitOn(&self.waiters) != Wake.Ready { self.arrived-- }
+        return false
+    }
+}
+
+/// A steady beat: `tick` returns every `ms` milliseconds counted from the start, however long the work in between takes. Beats that
+/// were missed are skipped, not made up for.
+export class Interval {
+    ctx: *FiberContext
+    period: i64
+    due: i64
+
+    fn init(self, ctx: *FiberContext, ms: i64) {
+        self.ctx = ctx
+        self.period = ms < 1 ? 1 : ms
+        self.due = nowMs() + self.period
+    }
+
+    /// Suspends until the next beat. False when the wait was interrupted.
+    fn tick(self) -> bool {
+        if !self.ctx.sleepUntil(self.due) { return false }
+        self.due += self.period
+        local now := nowMs()
+        if self.due <= now { self.due += (now - self.due) / self.period * self.period + self.period }
+        return true
+    }
+}

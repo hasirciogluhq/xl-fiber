@@ -1,102 +1,49 @@
 // FiberContext: a single-threaded executor and I/O reactor, the xl-fiber counterpart of asio's io_context / tokio's
 // current-thread runtime. `spawn` starts a fiber; `run`, `runOne`, `runFor`, `poll` and `pollOne` drive them. Fibers suspend
-// on `yieldNow`, `sleepFor`, I/O readiness (kqueue / epoll / WSAPoll), `Task.join` and channels. Finished fibers' stacks
-// are pooled.
-from "std" import panic
+// on `yieldNow`, `sleepFor`, I/O readiness (std's `Poller`), `Task.join` and the primitives of the other modules; every one of
+// those waits ends early when the task is cancelled or an enclosing `timeout` runs out. Finished fibers' stacks are pooled.
+//
+// One thread drives a context. From other threads only `postRemote`, `hold`, `release` and `stop` may be called.
+from "std" import panic, threadYield
 from "std/collections/vec" import Vec
-from "std/sys" import sysPollCreate, sysPollWatch, sysPollWait, sysClose, sysRead, sysWrite, sysClockNanos, sysPipe
+from "std/mem/mem" import currentAllocator
+from "std/sys" import Poller, sysRead, sysWrite, sysClockNanos, sysPipe, sysWouldBlock
 from "context" import Context, stackPlace
-from "stack" import Stack, DEFAULT_STACK_SIZE
+from "stack" import DEFAULT_STACK_SIZE
+from "fiber" import Fiber, FiberQueue, WaitList, Waiter, Wake, Source, NEVER, wakeError
+from "timers" import TimerHeap
+from "group" import GroupState
 
-// WOULD_BLOCK: what std's sysRead / sysWrite return when a non-blocking descriptor is not ready.
-#if os == "windows"
-define WOULD_BLOCK = -1                       // NtReadFile on an empty PIPE_NOWAIT pipe; std maps errors to -1
-@library("kernel32") declare fn Sleep(ms: u32)
-@library("kernel32") declare fn SetNamedPipeHandleState(h: i64, mode: *u32, maxCount: *u32, timeout: *u32) -> i32
-@library("kernel32") declare fn CreatePipe(read: *i64, write: *i64, attrs: *void, size: u32) -> i32
-#elif os == "macos"
-define WOULD_BLOCK = -35                      // -EAGAIN
-define SYS_FCNTL = 92
-define O_NONBLOCK = 0x4
-#elif arch == "x86_64"
-define WOULD_BLOCK = -11
-define SYS_FCNTL = 72
-define O_NONBLOCK = 0x800
-#else
-define WOULD_BLOCK = -11
-define SYS_FCNTL = 25
-define O_NONBLOCK = 0x800
-#endif
-
-/// Puts `fd` in non-blocking mode, which FiberContext.read / write need (a blocking fd stalls every fiber).
-/// Use it on pipes too: std rc.6 `sysPipe(fds, true)` leaves them blocking on macOS. On Windows it covers pipes.
-export fn setNonBlocking(fd: i32) -> bool {
-#if os == "windows"
-    local mode: u32 = 1                                   // PIPE_NOWAIT
-    return SetNamedPipeHandleState(fd as i64, &mode, nil, nil) != 0
-#else
-    local flags := syscall(SYS_FCNTL, fd, 3, 0)          // F_GETFL
-    return flags >= 0 && syscall(SYS_FCNTL, fd, 4, flags | O_NONBLOCK) >= 0   // F_SETFL
-#endif
-}
+// Resumptions between two looks at the poller while fibers are ready all the time, so a busy context still sees its I/O.
+define IO_INTERVAL = 64
 
 /// A non-blocking pipe for FiberContext.read / write: `fds[0]` reads, `fds[1]` writes. False on failure.
-/// (std rc.6 `sysPipe` fails under Windows/Wine and leaves macOS pipes blocking.)
-export fn openPipe(fds: *i32) -> bool {
-#if os == "windows"
-    local r: i64 = 0
-    local w: i64 = 0
-    if CreatePipe(&r, &w, nil, 65536) == 0 { return false }
-    fds[0] = r as i32
-    fds[1] = w as i32
-#else
-    if sysPipe(fds, false) < 0 { return false }
-#endif
-    return setNonBlocking(fds[0]) && setNonBlocking(fds[1])
-}
+export fn openPipe(fds: *i32) -> bool { return sysPipe(fds, true) == 0 }
 
 /// Milliseconds on the clock timers use.
 export fn nowMs() -> i64 { return sysClockNanos() / 1000000 }
 
-export class Fiber {
-    ctx: Context
-    stack: Stack
-    owner: *FiberContext
-    next: *Fiber       // link in exactly one FiberQueue at a time (ready, pool or a wait list)
-    joiner: *Fiber     // the fiber blocked in Task.join on this one
-    wake: i64          // timer deadline, ms
-    gen: u64           // bumped on reuse, so stale Task handles see "done"
-    done: bool
+/// Work another thread hands to a context; `run` is called on the context's own thread, outside any fiber.
+export struct Job { run: fn(*void), arg: *void, next: *Job }
 
-    fn init(self, owner: *FiberContext, size: usize) {
-        self.ctx = Context()
-        self.stack = Stack(size)
-        self.owner = owner
-        self.next = nil
-        self.joiner = nil
-        self.gen = 0
-        self.done = true
-    }
+/// A one-time wake-up that may come from another thread. It lives on the stack of the waiting fiber.
+export struct Signal { job: Job, fiber: *Fiber, fired: bool }
+
+fn deliver(p: *void) {
+    local s := p as *Signal
+    s.fired = true
+    if s.fiber.parked && s.fiber.signal == s { s.fiber.owner.resume(s.fiber, Wake.Ready) }
 }
 
-/// Intrusive FIFO of fibers: no allocation, O(1) push and pop.
-export struct FiberQueue { head: *Fiber, tail: *Fiber }
+impl Signal {
+    fn prepare(self: *Signal, fb: *Fiber) {
+        self.job = Job { run: deliver, arg: self as *void, next: nil }
+        self.fiber = fb
+        self.fired = false
+    }
 
-impl FiberQueue {
-    fn push(self: *FiberQueue, fb: *Fiber) {
-        fb.next = nil
-        if self.tail == nil { self.head = fb } else { self.tail.next = fb }
-        self.tail = fb
-    }
-    fn pop(self: *FiberQueue) -> *Fiber {
-        local fb := self.head
-        if fb != nil {
-            self.head = fb.next
-            if self.head == nil { self.tail = nil }
-        }
-        return fb
-    }
-    fn isEmpty(self: *FiberQueue) -> bool { return self.head == nil }
+    /// Wakes the waiting fiber. Callable from every thread, once.
+    fn fire(self: *Signal) { self.fiber.owner.submit(&self.job) }
 }
 
 /// A handle to a spawned fiber.
@@ -105,11 +52,18 @@ export struct Task { owner: *FiberContext, fiber: *Fiber, gen: u64 }
 impl Task {
     fn done(self: *Task) -> bool { return self.fiber.gen != self.gen || self.fiber.done }
 
-    /// Suspends the calling fiber until this task has finished. One joiner per task.
-    fn join(self: *Task) {
-        if self.done() { return }
-        self.fiber.joiner = self.owner.running()
-        self.owner.park()
+    /// Suspends the calling fiber until this task has finished. False when the wait itself was interrupted.
+    fn join(self: *Task) -> bool {
+        while !self.done() {
+            if self.owner.waitOn(&self.fiber.joiners) != Wake.Ready { return false }
+        }
+        return true
+    }
+
+    /// Asks the task to end: its current wait and every later one return early (`Wake.Cancelled`, `false`, `ERR_CANCELLED`), so it
+    /// can clean up and return. A task that has not started yet never does. Nothing happens to a finished one.
+    fn cancel(self: *Task) {
+        if !self.done() { self.owner.interrupt(self.fiber) }
     }
 }
 
@@ -118,36 +72,70 @@ fn fiberMain<F>(p: *void) {
     local fb := p as *Fiber
     {
         local f: F = __builtin_read(((fb.stack.top() - sizeOf(F)) & ~(15 as usize)) as *F)
-        f()
+        if !fb.cancelled || fb.always { f() }
     }
     fb.owner.finish()
+}
+
+/// A closure on its way to another thread's context.
+class RemoteSpawn<F> {
+    job: Job
+    ctx: *FiberContext
+    f: F
+
+    fn init(self, ctx: *FiberContext, f: F) {
+        local run: fn(*void) = launchRemote<F>
+        self.job = Job { run: run, arg: self as *void, next: nil }
+        self.ctx = ctx
+        __builtin_write(&self.f, f)
+    }
+}
+
+fn launchRemote<F>(p: *void) {
+    local r := p as *RemoteSpawn<F>
+    local ctx := r.ctx
+    local f: F = __builtin_read(&r.f)
+    currentAllocator.free(r as *void)
+    ctx.spawn(f)
 }
 
 export class FiberContext {
     sched: Context            // the run loop's own context
     ready: FiberQueue
     pool: FiberQueue          // finished fibers, stacks ready for reuse
-    timers: Vec<*Fiber>       // min-heap on `wake`
+    timers: TimerHeap
     fibers: Vec<*Fiber>       // every fiber this context owns
     current: *Fiber
     stackSize: usize          // for fibers created from now on
     live: usize               // spawned and not yet finished
     ioWaiting: usize
-    halted: bool
-    poller: i32
+    signalWaiting: usize      // fibers only another thread can wake
+    sinceIo: usize            // resumptions since the poller was last asked
+    poller: Poller
+    events: Vec<usize>        // what the last wait returned
+
+    // written by other threads
+    inbox: usize              // *Job, the newest first
+    holds: usize
+    callers: usize            // other threads inside a method of this context; `drop` waits for them to leave
+    halted: u32
+    closing: bool             // in `shutdown`: new tasks are born cancelled
 
     fn init(self) {
         self.sched = Context()
-        self.timers = Vec<*Fiber>()
+        self.timers = TimerHeap()
         self.fibers = Vec<*Fiber>()
+        self.events = Vec<usize>()
         self.stackSize = DEFAULT_STACK_SIZE
-        self.poller = sysPollCreate()
-        if self.poller < 0 { panic("xl-fiber: cannot create the I/O poller") }
+        self.poller = Poller()
+        if !self.poller.isOpen() { panic("xl-fiber: cannot create the I/O poller") }
     }
 
+    /// Unmaps the stacks. Fibers that are still suspended are abandoned: what their closures own is not released. `shutdown`
+    /// first ends them properly.
     fn drop(self) {
+        while __builtin_atomicLoad(&self.callers, MemoryOrder.seqCst) != 0 { threadYield() }
         for fb in self.fibers { delete *fb }
-        sysClose(self.poller)
     }
 
     // ---- driving the context (asio: run, run_one, run_for, run_until, poll, poll_one) --------------------------------
@@ -170,11 +158,31 @@ export class FiberContext {
     /// `poll`, but at most one resumption.
     fn pollOne(self) -> usize { return self.drive(0, true) }
 
-    /// Makes `run` and friends return as soon as the running fiber suspends. Pending fibers stay pending.
-    fn stop(self) { self.halted = true }
-    fn stopped(self) -> bool { return self.halted }
+    /// Makes `run` and friends return as soon as the running fiber suspends. Pending fibers stay pending. Callable from every
+    /// thread.
+    fn stop(self) {
+        self.enter()
+        __builtin_atomicStore(&self.halted, 1, MemoryOrder.seqCst)
+        self.exit()
+    }
+    fn stopped(self) -> bool { return __builtin_atomicLoad(&self.halted, MemoryOrder.seqCst) != 0 }
     /// Clears `stop` so the context can be run again.
-    fn restart(self) { self.halted = false }
+    fn restart(self) { __builtin_atomicStore(&self.halted, 0, MemoryOrder.release) }
+
+    /// Cancels every task and runs them to their end; tasks started meanwhile never run. Not to be called inside a fiber.
+    fn shutdown(self) {
+        self.restart()
+        self.takeJobs()
+        self.cancelAll()
+        self.run()
+        self.closing = false
+    }
+
+    /// Cancels every task there is, and those that are started until `run` has returned.
+    fn cancelAll(self) {
+        self.closing = true
+        for fb in self.fibers { if !(*fb).done { self.interrupt(*fb) } }
+    }
 
     /// Fibers spawned and not finished yet (asio's outstanding work).
     fn pending(self) -> usize { return self.live }
@@ -183,34 +191,66 @@ export class FiberContext {
     /// Whether the caller runs on one of this context's fibers.
     fn inFiber(self) -> bool { return self.current != nil }
 
+    // ---- from other threads -------------------------------------------------------------------------------------------
+
+    /// Keeps `run` waiting for `postRemote` even when no fiber is left, until as many `release` calls came (asio's work guard).
+    fn hold(self) { __builtin_atomicAdd(&self.holds, 1, MemoryOrder.seqCst) }
+    fn release(self) {
+        self.enter()
+        __builtin_atomicAdd(&self.holds, ~(0 as usize), MemoryOrder.seqCst)
+        self.exit()
+    }
+
+    // What another thread just published may be all the context waited for, and its owner may drop it at once. `enter` comes before
+    // the publication and `exit` ends with the last access, so `drop` can tell when the memory is free.
+    fn enter(self) { __builtin_atomicAdd(&self.callers, 1, MemoryOrder.seqCst) }
+    fn exit(self) {
+        self.poller.notify()
+        __builtin_atomicAdd(&self.callers, ~(0 as usize), MemoryOrder.seqCst)
+    }
+
+    /// Hands `job` to the thread that drives this context.
+    fn submit(self, job: *Job) {
+        self.enter()
+        local head := __builtin_atomicLoad(&self.inbox, MemoryOrder.relaxed)
+        while true {
+            job.next = head as *Job
+            local seen := __builtin_atomicCas(&self.inbox, head, job as usize, MemoryOrder.seqCst)
+            if seen == head { break }
+            head = seen
+        }
+        self.exit()
+    }
+
     // ---- inside a fiber -----------------------------------------------------------------------------------------------
 
     /// Lets the other ready fibers run first.
     fn yieldNow(self) {
         self.ready.push(self.running())
-        self.park()
+        self.leave()
     }
 
-    fn sleepFor(self, ms: i64) { self.sleepUntil(nowMs() + ms) }
+    /// Suspends for `ms` milliseconds. False when interrupted before that.
+    fn sleepFor(self, ms: i64) -> bool { return self.sleepUntil(nowMs() + ms) }
 
-    fn sleepUntil(self, deadline: i64) {
-        local fb := self.running()
-        fb.wake = deadline
-        self.timerPush(fb)
-        self.park()
-    }
+    fn sleepUntil(self, deadline: i64) -> bool { return self.suspend(nil, 0, deadline) == Wake.Elapsed }
 
-    /// Suspends until `fd` is readable (or writable). False when the poller refuses the descriptor.
-    fn waitReadable(self, fd: i32) -> bool { return self.waitIo(fd, false) }
-    fn waitWritable(self, fd: i32) -> bool { return self.waitIo(fd, true) }
+    /// Whether the running task was cancelled; a long computation without waits asks this now and then.
+    fn cancelled(self) -> bool { return self.running().cancelled }
+
+    /// Suspends until `fd` is readable (or writable). One fiber may wait for each of the two at a time. False when the poller
+    /// refuses the descriptor or the wait was interrupted.
+    fn waitReadable(self, fd: i32) -> bool { return self.waitIo(fd, false) == IO_READY }
+    fn waitWritable(self, fd: i32) -> bool { return self.waitIo(fd, true) == IO_READY }
 
     /// Reads from a non-blocking descriptor, suspending the fiber while no data is available. Bytes read, 0 at end of
-    /// file, negative on error.
+    /// file, negative on error (`ERR_TIMED_OUT`, `ERR_CANCELLED` and `ERR_CLOSED` when the wait was interrupted).
     fn read(self, fd: i32, buf: *u8, n: usize) -> isize {
         while true {
             local r := sysRead(fd, buf, n)
-            if r != WOULD_BLOCK { return r }
-            self.awaitIo(fd, false)
+            if !sysWouldBlock(r as i64) { return r }
+            local w := self.awaitIo(fd, false)
+            if w != 0 { return w }
         }
         return 0
     }
@@ -220,15 +260,43 @@ export class FiberContext {
         local done: usize = 0
         while done < n {
             local r := sysWrite(fd, (buf as usize + done) as *u8, n - done)
-            if r == WOULD_BLOCK || r == 0 {             // a full PIPE_NOWAIT pipe on Windows accepts 0 bytes
-                self.awaitIo(fd, true)
-            } else if r < 0 {
-                return r
-            } else {
+            if r > 0 {
                 done += r as usize
+            } else if r == 0 || sysWouldBlock(r as i64) {     // a full PIPE_NOWAIT pipe on Windows accepts 0 bytes
+                local w := self.awaitIo(fd, true)
+                if w != 0 { return w }
+            } else {
+                return r
             }
         }
         return done as isize
+    }
+
+    /// Ends the waits of other fibers on `fd` with `Wake.Closed`; call it before closing a descriptor others may wait on.
+    fn wakeClosed(self, reader: *Fiber, writer: *Fiber) {
+        if reader != nil && reader.parked { self.resume(reader, Wake.Closed) }
+        if writer != nil && writer.parked { self.resume(writer, Wake.Closed) }
+    }
+
+    /// `select` over `sources[0..n]`.
+    fn selectOf(self, sources: *Source, n: usize) -> i64 {
+        if n == 0 || n > MAX_SOURCES { panic("xl-fiber: select takes 1 to 16 sources") }
+        local woken := false
+        while true {
+            local found: i64 = -1
+            for i in 0..n {
+                local s := &sources[i]
+                if !s.ready(s.arg) { continue }
+                if found < 0 { found = i as i64 } else if woken { s.list.wakeOne() }    // the wake-up may have been meant for this one
+            }
+            if found >= 0 { return found }
+            local empty := Waiter { fiber: self.running(), list: nil, prev: nil, next: nil, want: 0 }
+            local waits: [Waiter; MAX_SOURCES] = [empty; MAX_SOURCES]
+            for i in 0..n { waits[i].list = sources[i].list }
+            if self.suspend(&waits[0], n, NEVER) != Wake.Ready { return -1 }
+            woken = true
+        }
+        return -1
     }
 
     // ---- building blocks for synchronisation primitives ---------------------------------------------------------------
@@ -239,29 +307,92 @@ export class FiberContext {
         return self.current
     }
 
-    /// Suspends the running fiber until someone `wake`s it.
-    fn park(self) { self.running().ctx.switchTo(&self.sched) }
+    /// Suspends the running fiber on the wait list `q` until `wakeOne` or `wakeAll` reaches it.
+    fn waitOn(self, q: *WaitList) -> Wake { return self.waitFor(q, 0) }
 
-    /// Suspends the running fiber on the wait list `q`.
-    fn waitOn(self, q: *FiberQueue) {
-        q.push(self.running())
-        self.park()
+    /// `waitOn` with a request the owner of the list reads from `Waiter.want`.
+    fn waitFor(self, q: *WaitList, want: usize) -> Wake {
+        local w := Waiter { fiber: self.running(), list: q, prev: nil, next: nil, want: want }
+        return self.suspend(&w, 1, NEVER)
     }
 
-    /// Makes a parked fiber ready again; nil is ignored.
-    fn wake(self, fb: *Fiber) {
-        if fb != nil { self.ready.push(fb) }
+    /// Suspends the running fiber on the lists of `waits[0..n]` (each entry names its list) until one of them wakes it or the clock
+    /// reaches `until`. When the task is already cancelled or out of time it lets the others run once and returns.
+    fn suspend(self, waits: *Waiter, n: usize, until: i64) -> Wake {
+        local fb := self.running()
+        local limit: i64 = NEVER
+        if fb.shields == 0 {
+            if fb.cancelled || (fb.deadline != NEVER && nowMs() >= fb.deadline) {
+                self.unwatch(fb)
+                self.yieldNow()
+                if fb.cancelled { return Wake.Cancelled }
+                fb.expired = true
+                return Wake.TimedOut
+            }
+            limit = fb.deadline
+        }
+        for i in 0..n {
+            local w := &waits[i]
+            w.list.push(w)
+        }
+        fb.waits = waits
+        fb.waitCount = n
+        fb.ownTime = until <= limit
+        fb.wakeAt = fb.ownTime ? until : limit
+        if fb.wakeAt != NEVER { self.timers.push(fb) }
+        fb.parked = true
+        self.leave()
+        return fb.outcome
+    }
+
+    /// Ends the suspension of the parked fiber `fb`: takes it out of everything it waits on and makes it ready.
+    fn resume(self, fb: *Fiber, outcome: Wake) {
+        for i in 0..fb.waitCount {
+            local w := &fb.waits[i]
+            if w.list != nil { w.list.remove(w) }
+        }
+        fb.waitCount = 0
+        self.timers.remove(fb)
+        self.unwatch(fb)
+        fb.parked = false
+        fb.outcome = outcome
+        self.ready.push(fb)
+    }
+
+    /// Suspends until `s` is fired by another thread. With an interruption the signal may still be on its way: the caller must
+    /// make sure that it is not before `s` goes out of scope.
+    fn waitSignal(self, s: *Signal) -> Wake {
+        local fb := self.running()
+        local w := Wake.Ready
+        self.signalWaiting++
+        fb.signal = s
+        if !s.fired { w = self.suspend(nil, 0, NEVER) }
+        fb.signal = nil
+        self.signalWaiting--
+        return s.fired ? Wake.Ready : w
+    }
+
+    /// Marks the task of `fb` cancelled and ends its wait.
+    fn interrupt(self, fb: *Fiber) {
+        fb.cancelled = true
+        if fb.parked && fb.shields == 0 { self.resume(fb, Wake.Cancelled) }
     }
 
     // ---- internals ----------------------------------------------------------------------------------------------------
+
+    /// Continues the run loop; returns when the fiber is resumed.
+    fn leave(self) { self.running().ctx.switchTo(&self.sched) }
 
     fn finish(self) {
         local fb := self.running()
         fb.done = true
         self.live--
-        self.wake(fb.joiner)
-        fb.joiner = nil
-        fb.ctx.switchTo(&self.sched)
+        fb.joiners.wakeAll()
+        if fb.group != nil {
+            fb.group.live--
+            if fb.group.live == 0 { fb.group.idle.wakeAll() }
+        }
+        self.leave()
         panic("xl-fiber: a finished fiber was resumed")
     }
 
@@ -271,41 +402,82 @@ export class FiberContext {
             fb = new Fiber(self, self.stackSize)
             self.fibers.push(fb)
         }
-        fb.gen++
-        fb.done = false
         return fb
     }
 
-    /// Waits for readiness; a descriptor the poller cannot watch (pipes on Windows, regular files) is retried after
-    /// the other fibers ran, or after 1 ms when none is ready.
-    fn awaitIo(self, fd: i32, write: bool) {
-        if self.waitIo(fd, write) { return }
-        if self.ready.isEmpty() { self.sleepFor(1) } else { self.yieldNow() }
+    /// Waits for readiness of `fd`: 0 to try again, or an error. A descriptor the poller cannot watch (pipes on Windows, regular
+    /// files) is retried after the other fibers ran, or after 1 ms when none is ready.
+    fn awaitIo(self, fd: i32, write: bool) -> isize {
+        local r := self.waitIo(fd, write)
+        if r != IO_REFUSED { return r }
+        local w := self.suspend(nil, 0, self.ready.isEmpty() ? nowMs() + 1 : 0)
+        return w == Wake.Elapsed ? 0 : wakeError(w)
     }
 
-    /// Blocks for I/O events up to `timeout` ms (-1 forever); stores fiber tokens, returns how many.
-    fn waitEvents(self, tokens: *usize, timeout: i32) -> i32 {
-#if os == "windows"
-        if self.ioWaiting == 0 {                    // WSAPoll returns at once on an empty set: sleep for the timers
-            Sleep(timeout as u32)
-            return 0
-        }
-#endif
-        return sysPollWait(self.poller, tokens, 16, timeout)
-    }
-
-    fn waitIo(self, fd: i32, write: bool) -> bool {
+    /// Suspends until `fd` is ready: IO_READY, IO_REFUSED when the poller cannot watch it, or an error.
+    fn waitIo(self, fd: i32, write: bool) -> isize {
         local fb := self.running()
-        if sysPollWatch(self.poller, fd, write, fb as usize) < 0 { return false }
+        if !self.poller.watch(fd, write, fb as usize) { return IO_REFUSED }
+        fb.ioFd = fd
+        fb.ioWrite = write
         self.ioWaiting++
-        self.park()
-        return true
+        local w := self.suspend(nil, 0, NEVER)
+        return w == Wake.Ready ? IO_READY : wakeError(w)
+    }
+
+    fn unwatch(self, fb: *Fiber) {
+        if fb.ioFd < 0 { return }
+        self.poller.unwatch(fb.ioFd, fb.ioWrite)
+        fb.ioFd = -1
+        self.ioWaiting--
+    }
+
+    /// Asks the poller, for up to `timeout` ms (-1 forever), and readies the fibers whose descriptors are.
+    fn collectIo(self, timeout: i32) {
+        self.sinceIo = 0
+        self.events.clear()
+        self.poller.wait(&self.events, timeout)
+        for token in self.events {
+            local fb := *token as *Fiber
+            fb.ioFd = -1                            // reported, so no longer watched
+            self.ioWaiting--
+            self.resume(fb, Wake.Ready)
+        }
+    }
+
+    /// Runs the jobs other threads submitted, oldest first.
+    fn takeJobs(self) {
+        if __builtin_atomicLoad(&self.inbox, MemoryOrder.seqCst) == 0 { return }       // seqCst: not before the end of the last wait
+        local newest := __builtin_atomicXchg(&self.inbox, 0, MemoryOrder.seqCst) as *Job
+        local oldest: *Job = nil
+        while newest != nil {
+            local next := newest.next
+            newest.next = oldest
+            oldest = newest
+            newest = next
+        }
+        while oldest != nil {
+            local next := oldest.next               // the job may free itself
+            oldest.run(oldest.arg)
+            oldest = next
+        }
+    }
+
+    fn fireTimers(self) {
+        if self.timers.isEmpty() { return }
+        local now := nowMs()
+        while !self.timers.isEmpty() && self.timers.first().wakeAt <= now {
+            local fb := self.timers.first()
+            if !fb.ownTime { fb.expired = true }
+            self.resume(fb, fb.ownTime ? Wake.Elapsed : Wake.TimedOut)
+        }
     }
 
     /// The run loop. `deadline` < 0 blocks as long as needed, 0 never blocks; `once` stops after one resumption.
     fn drive(self, deadline: i64, once: bool) -> usize {
+        if self.current != nil { panic("xl-fiber: a context cannot be run by its own fibers") }
         local count: usize = 0
-        while !self.halted && self.fill(deadline) {
+        while !self.stopped() && self.fill(deadline) {
             local fb := self.ready.pop()
             self.current = fb
             self.sched.switchTo(&fb.ctx)
@@ -313,6 +485,7 @@ export class FiberContext {
             if fb.done { self.pool.push(fb) }
             count++
             if once { break }
+            if deadline > 0 && (count & 15) == 0 && nowMs() >= deadline { break }
         }
         return count
     }
@@ -320,61 +493,46 @@ export class FiberContext {
     /// Makes sure a fiber is ready, collecting due timers and I/O and waiting up to `deadline`. False when none will be.
     fn fill(self, deadline: i64) -> bool {
         local polled := false
-        while true {
-            local now := nowMs()
-            while self.timers.length() > 0 && (*self.timers.get(0)).wake <= now { self.ready.push(self.timerPop()) }
-            if !self.ready.isEmpty() { return true }
-            if self.timers.length() == 0 && self.ioWaiting == 0 { return false }
-            if polled && deadline >= 0 && now >= deadline { return false }
-            local until: i64 = self.timers.length() > 0 ? (*self.timers.get(0)).wake : -1
-            if deadline >= 0 && (until < 0 || deadline < until) { until = deadline }
-            local tokens: [usize; 16]
-            local n := self.waitEvents(&tokens[0], until < 0 ? -1 : (until > now ? (until - now) as i32 : 0))
-            for i in 0..n as usize {
-                self.ioWaiting--
-                self.ready.push(tokens[i] as *Fiber)
+        while !self.stopped() {
+            self.takeJobs()
+            self.fireTimers()
+            if !self.ready.isEmpty() {
+                self.sinceIo++
+                if self.sinceIo >= IO_INTERVAL && self.ioWaiting > 0 { self.collectIo(0) }
+                return true
             }
+            if self.timers.isEmpty() && self.ioWaiting == 0 && self.signalWaiting == 0 &&
+               __builtin_atomicLoad(&self.holds, MemoryOrder.seqCst) == 0 {
+                return __builtin_atomicLoad(&self.inbox, MemoryOrder.seqCst) != 0 ? self.fill(deadline) : false
+            }
+            local now := nowMs()
+            if polled && deadline >= 0 && now >= deadline { return false }
+            local until: i64 = self.timers.isEmpty() ? NEVER : self.timers.first().wakeAt
+            if deadline >= 0 && deadline < until { until = deadline }
+            self.collectIo(until == NEVER ? -1 : until <= now ? 0 : until - now > MAX_WAIT ? MAX_WAIT : (until - now) as i32)
             polled = true
         }
         return false
     }
-
-    fn timerPush(self, fb: *Fiber) {
-        self.timers.push(fb)
-        local i := self.timers.length() - 1
-        while i > 0 {
-            local parent := *self.timers.get((i - 1) / 2)
-            if parent.wake <= fb.wake { break }
-            self.timers.set(i, parent)
-            i = (i - 1) / 2
-        }
-        self.timers.set(i, fb)
-    }
-
-    fn timerPop(self) -> *Fiber {
-        local top := *self.timers.get(0)
-        local last := self.timers.pop()
-        local n := self.timers.length()
-        if n > 0 {
-            local i: usize = 0
-            while true {
-                local c := 2 * i + 1
-                if c >= n { break }
-                if c + 1 < n && (*self.timers.get(c + 1)).wake < (*self.timers.get(c)).wake { c++ }
-                if last.wake <= (*self.timers.get(c)).wake { break }
-                self.timers.set(i, *self.timers.get(c))
-                i = c
-            }
-            self.timers.set(i, last)
-        }
-        return top
-    }
 }
+
+define MAX_SOURCES = 16             // of one select
+define MAX_WAIT = 1000000000        // ms given to one poller wait, which counts in i32
+
+// Results of waitIo besides the errors.
+define IO_READY = 0
+define IO_REFUSED = 1
 
 impl FiberContext {
     /// Starts `f()` on a new (or recycled) fiber. It first runs when the context is driven.
-    fn spawn<F>(self: *FiberContext, f: F) -> Task {
+    fn spawn<F>(self: *FiberContext, f: F) -> Task { return self.spawnIn(nil, f) }
+
+    /// `spawn` as a member of `group` (see TaskGroup).
+    fn spawnIn<F>(self: *FiberContext, group: *GroupState, f: F) -> Task {
         local fb := self.acquire()
+        fb.reset(group)
+        fb.cancelled = self.closing
+        if group != nil { group.live++ }
         local entry: fn(*void) = fiberMain<F>
         fb.ctx.start(&fb.stack, stackPlace(fb.stack.top(), f), entry, fb as *void)
         self.live++
@@ -385,8 +543,51 @@ impl FiberContext {
     /// Queues `f()` to run later on this context (asio post).
     fn post<F>(self: *FiberContext, f: F) { self.spawn(f) }
 
+    /// `post` from any thread: `f` runs as a fiber on the thread that drives this context. The context must outlive the call, and
+    /// needs a `hold` when its fibers may all be done before.
+    fn postRemote<F>(self: *FiberContext, f: F) {
+        local r := new RemoteSpawn<F>(self, f)
+        self.submit(&r.job)
+    }
+
     /// Runs `f()` right away when called from one of this context's fibers, otherwise queues it (asio dispatch).
     fn dispatch<F>(self: *FiberContext, f: F) {
         if self.current != nil { f() } else { self.spawn(f) }
+    }
+
+    /// Waits for the first of several things (tokio's select!, Go's select).
+    ///
+    ///     local which := ctx.select([jobs.readable(), quit.source()])
+    ///     if which == 0 { local job := jobs.tryRecv() }
+    ///
+    /// Suspends until one of `sources` (at most 16) is ready and returns its index, the lowest one when several are; -1 when the
+    /// wait was interrupted. The operation itself is still to be done, with a call that does not suspend (`tryRecv`): nothing can
+    /// come in between.
+    fn select<A>(self: *FiberContext, sources: A) -> i64 {
+        return self.selectOf(&sources as *void as *Source, sizeOf(A) / sizeOf(Source))
+    }
+
+    /// Runs `f()` on the running fiber with `ms` milliseconds to finish. When they are over, the wait `f` is in and all later ones
+    /// return early, as with a cancellation, until `f` returns. False when that happened. Timeouts nest; the nearest one counts.
+    fn timeout<F>(self: *FiberContext, ms: i64, f: F) -> bool {
+        local fb := self.running()
+        local outer := fb.deadline
+        local before := fb.expired
+        local mine := nowMs() + ms
+        if mine < outer { fb.deadline = mine }
+        fb.expired = false
+        f()
+        local hit := fb.expired
+        fb.deadline = outer
+        fb.expired = before || (hit && outer <= mine)
+        return !hit
+    }
+
+    /// Runs `f()` on the running fiber with cancellation and timeouts put off until it returns: for cleanup that has to wait.
+    fn shield<F>(self: *FiberContext, f: F) {
+        local fb := self.running()
+        fb.shields++
+        f()
+        fb.shields--
     }
 }

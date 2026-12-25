@@ -1,0 +1,202 @@
+// Cancellation, timeouts, shields and task groups.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "std" import Vec
+from "../runtime" import FiberContext, Task, nowMs, openPipe
+from "../fiber" import ERR_CANCELLED, ERR_TIMED_OUT
+from "../channel" import Channel
+from "../group" import TaskGroup
+from "std/sys" import sysClose
+
+fn cancelEndsWaits(t: *T) {
+    local ctx := FiberContext()
+    local ch := Channel<i64>(&ctx, 1)
+    local fds: [i32; 2] = [0; 2]
+    expectTrue(t, openPipe(&fds[0]))
+    local (slept, got, code, again) = (true, true, 0 as isize, true)
+    local (byte, started) = (0 as u8, false)
+    local a := ctx.spawn(|| {
+        slept = ctx.sleepFor(60000)
+        again = ctx.sleepFor(60000)                      // every later wait ends too
+        expectTrue(t, ctx.cancelled())
+    })
+    local b := ctx.spawn(|| { got = ch.recv().isSome() })
+    local c := ctx.spawn(|| { code = ctx.read(fds[0], &byte, 1) })
+    ctx.spawn(|| {
+        ctx.yieldNow()
+        a.cancel()
+        b.cancel()
+        c.cancel()
+        local never1 := ctx.spawn(|| { started = true })
+        never1.cancel()
+        expectTrue(t, a.join() && b.join() && c.join() && never1.join())
+        a.cancel()                                       // nothing happens to a finished task
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start < 1000)
+    expectFalse(t, slept || got || again || started)
+    expectEq(t, code as i64, ERR_CANCELLED)
+    expectTrue(t, ch.receivers.isEmpty())
+    sysClose(fds[0])
+    sysClose(fds[1])
+}
+
+fn timeouts(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        expectTrue(t, ctx.timeout(1000, || { ctx.sleepFor(1) }))
+        expectFalse(t, ctx.timeout(5, || { expectFalse(t, ctx.sleepFor(60000)) }))
+        expectTrue(t, ctx.sleepFor(1))                   // over
+        expectFalse(t, ctx.cancelled())
+
+        // the inner one runs out, the outer one does not
+        local inner := true
+        expectTrue(t, ctx.timeout(1000, || {
+            inner = ctx.timeout(3, || { ctx.sleepFor(60000) })
+            expectTrue(t, ctx.sleepFor(1))
+        }))
+        expectFalse(t, inner)
+
+        // the outer one is nearer: both report it
+        inner = true
+        expectFalse(t, ctx.timeout(3, || { inner = ctx.timeout(1000, || { ctx.sleepFor(60000) }) }))
+        expectFalse(t, inner)
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start < 1000)
+}
+
+fn shields(t: *T) {
+    local ctx := FiberContext()
+    local (cleaned, after) = (false, true)
+    local task := ctx.spawn(|| {
+        ctx.sleepFor(60000)
+        ctx.shield(|| { cleaned = ctx.sleepFor(2) })     // cleanup that waits
+        after = ctx.sleepFor(1)
+    })
+    ctx.spawn(|| { task.cancel() })
+    ctx.run()
+    expectTrue(t, cleaned && !after)
+}
+
+fn groups(t: *T) {
+    local ctx := FiberContext()
+    local (sum, ended) = (0 as i64, 0)
+    local (rt, s, e) = (&ctx, &sum, &ended)
+    ctx.spawn(|| {
+        {
+            local g := TaskGroup(&ctx)
+            for i in 1..=100 {
+                g.spawn(move || {
+                    rt.sleepFor(i % 3)
+                    *s += i as i64
+                })
+            }
+            expectEq(t, g.count() as i64, 100)
+            expectTrue(t, g.wait())
+            expectEq(t, sum, 5050)
+
+            for i in 0..5 {
+                g.spawn(move || {
+                    rt.sleepFor(60000)
+                    *e += 1
+                })
+            }
+            ctx.yieldNow()
+        }                                                // the drop cancels them and waits
+        expectEq(t, ended as i64, 5)
+
+        // a timeout around wait cancels the group
+        local g := TaskGroup(&ctx)
+        g.spawn(|| {
+            ctx.sleepFor(60000)
+            ended++
+        })
+        expectFalse(t, ctx.timeout(3, || { expectFalse(t, g.wait()) }))
+        expectTrue(t, g.wait())
+        expectEq(t, ended as i64, 6)
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start < 1000)
+}
+
+fn shutdownEndsAll(t: *T) {
+    local ctx := FiberContext()
+    local (ended, late) = (0, false)
+    local (rt, e, l) = (&ctx, &ended, &late)
+    for i in 0..10 {
+        ctx.spawn(move || {
+            rt.sleepFor(60000)
+            *e += 1
+            rt.spawn(move || { *l = true })              // too late to start
+        })
+    }
+    ctx.poll()
+    ctx.shutdown()
+    expectEq(t, ended as i64, 10)
+    expectFalse(t, late)
+    expectEq(t, ctx.pending() as i64, 0)
+    ctx.spawn(|| { late = true })                        // the context is usable again
+    ctx.run()
+    expectTrue(t, late)
+}
+
+/// A fiber that never waits must not keep timers and I/O of the others from being seen.
+fn busyFiberIsFair(t: *T) {
+    local ctx := FiberContext()
+    local fds: [i32; 2] = [0; 2]
+    expectTrue(t, openPipe(&fds[0]))
+    local (byte, timer, stop) = (0 as u8, false, false)
+    ctx.spawn(|| {
+        local start := nowMs()
+        while !stop && nowMs() - start < 3000 { ctx.yieldNow() }
+        expectTrue(t, stop)
+    })
+    ctx.spawn(|| {
+        ctx.read(fds[0], &byte, 1)
+        stop = timer
+    })
+    ctx.spawn(|| {
+        timer = ctx.sleepFor(3)
+        local b: u8 = 7
+        ctx.write(fds[1], &b, 1)
+    })
+    ctx.run()
+    expectEq(t, byte as i64, 7)
+    sysClose(fds[0])
+    sysClose(fds[1])
+}
+
+fn manyTimersCancelled(t: *T) {
+    local ctx := FiberContext()
+    local tasks := Vec<Task>()
+    local woken: i64 = 0
+    local (rt, n) = (&ctx, &woken)
+    for i in 0..500 {
+        tasks.push(ctx.spawn(move || {
+            if rt.sleepFor(i % 7 == 0 ? 1 : 60000) { *n += 1 }
+        }))
+    }
+    ctx.spawn(|| {
+        ctx.sleepFor(5)
+        for i in 0 as usize..500 { tasks.get((i * 7) % 500).cancel() }
+    })
+    ctx.run()
+    expectEq(t, woken, 72)
+    expectTrue(t, ctx.timers.isEmpty())
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "cancel ends every kind of wait", cancelEndsWaits)
+    test(&s, "timeouts nest", timeouts)
+    test(&s, "shield puts a cancellation off", shields)
+    test(&s, "TaskGroup waits, cancels and cleans up", groups)
+    test(&s, "shutdown ends all tasks", shutdownEndsAll)
+    test(&s, "a busy fiber does not starve timers and I/O", busyFiberIsFair)
+    test(&s, "timers cancelled out of order", manyTimersCancelled)
+    return suiteRun(&s)
+}

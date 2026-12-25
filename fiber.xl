@@ -1,0 +1,150 @@
+// Fibers and the lists they wait on: the data the scheduler (runtime.xl) and the synchronisation primitives share.
+from "context" import Context
+from "stack" import Stack
+from "runtime" import FiberContext, Signal
+from "group" import GroupState
+
+/// How a suspension ended.
+export enum Wake: i32 {
+    Ready           // what the fiber waited for happened
+    Elapsed         // the time given to this one wait is over
+    TimedOut        // the deadline of an enclosing `timeout` passed
+    Cancelled       // the task was cancelled
+    Closed          // the socket was closed by another fiber
+}
+
+/// No deadline.
+export define NEVER = 9223372036854775807
+
+// What an I/O operation returns instead of a byte count when its wait was interrupted. OS errors are small negative numbers.
+export define ERR_TIMED_OUT = -1000001
+export define ERR_CANCELLED = -1000002
+export define ERR_CLOSED = -1000003
+
+/// The I/O result of an interrupted wait.
+export fn wakeError(w: Wake) -> isize {
+    return w == Wake.TimedOut || w == Wake.Elapsed ? ERR_TIMED_OUT : w == Wake.Cancelled ? ERR_CANCELLED : ERR_CLOSED
+}
+
+export class Fiber {
+    ctx: Context
+    stack: Stack
+    owner: *FiberContext
+    next: *Fiber            // link in the ready queue or the pool
+    gen: u64                // bumped on reuse, so stale Task handles see "done"
+    done: bool
+    started: bool
+
+    // the current suspension
+    parked: bool
+    outcome: Wake
+    waits: *Waiter          // the entries this fiber has in wait lists, on its own stack
+    waitCount: usize
+    wakeAt: i64             // key in the timer heap, ms
+    heapAt: usize           // 1 + index in the timer heap; 0 when not in it
+    ownTime: bool           // `wakeAt` is the time of this wait, not the enclosing deadline
+    ioFd: i32               // the descriptor watched, -1 when none
+    ioWrite: bool
+    signal: *Signal
+
+    // interruption
+    deadline: i64           // of the innermost `timeout`, ms
+    expired: bool           // that deadline interrupted something
+    cancelled: bool
+    shields: i32            // > 0: neither interrupts
+    always: bool            // runs even when cancelled before its start
+
+    joiners: WaitList
+    group: *GroupState
+
+    fn init(self, owner: *FiberContext, size: usize) {
+        self.ctx = Context()
+        self.stack = Stack(size)
+        self.owner = owner
+        self.gen = 0
+        self.done = true
+        self.ioFd = -1
+    }
+
+    /// Readies a new or recycled fiber for its next task.
+    fn reset(self, group: *GroupState) {
+        self.gen++
+        self.done = false
+        self.started = false
+        self.deadline = NEVER
+        self.expired = false
+        self.cancelled = false
+        self.shields = 0
+        self.always = false
+        self.group = group
+    }
+}
+
+/// Intrusive FIFO of fibers: no allocation, O(1) push and pop.
+export struct FiberQueue { head: *Fiber, tail: *Fiber }
+
+impl FiberQueue {
+    fn push(self: *FiberQueue, fb: *Fiber) {
+        fb.next = nil
+        if self.tail == nil { self.head = fb } else { self.tail.next = fb }
+        self.tail = fb
+    }
+    fn pop(self: *FiberQueue) -> *Fiber {
+        local fb := self.head
+        if fb != nil {
+            self.head = fb.next
+            if self.head == nil { self.tail = nil }
+        }
+        return fb
+    }
+    fn isEmpty(self: *FiberQueue) -> bool { return self.head == nil }
+}
+
+/// One fiber's place in one wait list. It lives on the stack of the waiting fiber; a fiber in `select` has several.
+export struct Waiter {
+    fiber: *Fiber
+    list: *WaitList         // nil when in no list
+    prev: *Waiter
+    next: *Waiter
+    want: usize             // for the owner of the list: permits asked for, reader or writer
+}
+
+/// An intrusive FIFO of waiting fibers, removable from the middle.
+export struct WaitList { head: *Waiter, tail: *Waiter }
+
+impl WaitList {
+    fn push(self: *WaitList, w: *Waiter) {
+        w.list = self
+        w.next = nil
+        w.prev = self.tail
+        if self.tail == nil { self.head = w } else { self.tail.next = w }
+        self.tail = w
+    }
+
+    fn remove(self: *WaitList, w: *Waiter) {
+        if w.prev == nil { self.head = w.next } else { w.prev.next = w.next }
+        if w.next == nil { self.tail = w.prev } else { w.next.prev = w.prev }
+        w.list = nil
+    }
+
+    fn isEmpty(self: *WaitList) -> bool { return self.head == nil }
+
+    /// Wakes the fiber that has waited longest; false when nobody waits.
+    fn wakeOne(self: *WaitList) -> bool {
+        if self.head == nil { return false }
+        local fb := self.head.fiber
+        fb.owner.resume(fb, Wake.Ready)         // takes it out of every list
+        return true
+    }
+
+    fn wakeAll(self: *WaitList) {
+        while self.wakeOne() { }
+    }
+}
+
+/// Something `select` can wait for (FiberContext.select): `Channel.readable()`, `Event.source()` and so on.
+export struct Source {
+    ready: fn(*void) -> bool    // whether the operation would succeed at once
+    arg: *void
+    list: *WaitList             // where a fiber waits for that
+}

@@ -1,0 +1,50 @@
+// Future<T>: a task with a result (tokio's JoinHandle<T>).
+//
+//     local size := Future<i64>(&ctx)
+//     size.spawn(|| measure())
+//     switch size.get() { case Option.Some(n) { ... } case Option.None { ... } }
+from "std" import panic
+from "std/collections/option" import Option
+from "channel" import Oneshot
+from "fiber" import Source
+from "runtime" import FiberContext, Task
+
+export class Future<T> {
+    result: Oneshot<T>
+    task: Task
+
+    fn init(self, ctx: *FiberContext) {
+        self.result = Oneshot<T>(ctx)
+        self.task = Task { owner: ctx, fiber: nil, gen: 0 }
+    }
+
+    /// Cancels the task if it is still running and waits for its end, because it writes its result here.
+    fn drop(self) {
+        if self.task.fiber == nil || self.task.done() { return }
+        self.task.cancel()
+        self.task.owner.running().shields++
+        self.task.join()
+        self.task.owner.running().shields--
+    }
+
+    /// Suspends until the task has finished and takes its result. None when it was cancelled before it started, when the result was
+    /// taken before, or when this wait was interrupted.
+    fn get(self) -> Option<T> {
+        if !self.result.isReady() && self.task.fiber != nil && !self.task.join() { return Option.None }
+        if !self.result.isReady() { return Option.None }
+        return self.result.recv()
+    }
+
+    fn done(self) -> bool { return self.task.fiber != nil && self.task.done() }
+    fn cancel(self) { if self.task.fiber != nil { self.task.cancel() } }
+    /// For `select`: ready when the result is there.
+    fn readable(self) -> Source { return self.result.readable() }
+}
+
+impl<T> Future<T> {
+    /// Starts `f()`, whose result this future holds. Once per future, which must stay in place while the task runs.
+    fn spawn<F>(self: *Future<T>, f: F) {
+        if self.task.fiber != nil { panic("xl-fiber: a Future runs one task") }
+        self.task = self.task.owner.spawn(move || { self.result.send(f()) })
+    }
+}

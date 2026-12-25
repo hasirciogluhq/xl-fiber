@@ -1,0 +1,321 @@
+// Channels, select and the synchronisation primitives between fibers of one context.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import Option, String
+from "../runtime" import FiberContext, nowMs
+from "../channel" import Channel, Oneshot, Broadcast, Watch, UNBOUNDED
+from "../sync" import Mutex, RwLock, Semaphore, Event, Notify, WaitGroup, Barrier, Interval
+from "../future" import Future
+
+fn channelBasics(t: *T) {
+    local ctx := FiberContext()
+    local ch := Channel<String>(&ctx, 2)
+    expectTrue(t, ch.trySend(String("a")) && ch.trySend(String("b")))
+    expectFalse(t, ch.trySend(String("c")))              // full: dropped
+    local all := String()
+    ctx.spawn(|| {
+        for s in ch { all.append(&s) }
+    })
+    ctx.spawn(|| {
+        ch.send(String("d"))
+        ch.close()
+        expectFalse(t, ch.send(String("e")))
+    })
+    ctx.run()
+    expectEqStr(t, all.asStr(), "abd")
+    expectTrue(t, ch.tryRecv().isNone())
+
+    local free := Channel<i64>(&ctx, UNBOUNDED)
+    for i in 0..1000 { free.trySend(i) }
+    local sum: i64 = 0
+    while free.length() > 0 { sum += free.tryRecv().unwrap() }
+    expectEq(t, sum, 499500)
+}
+
+fn selectTakesWhatIsReady(t: *T) {
+    local ctx := FiberContext()
+    local a := Channel<i64>(&ctx, 1)
+    local b := Channel<i64>(&ctx, 1)
+    local quit := Event(&ctx)
+    local (sumA, sumB) = (0, 0)
+    local ended := false
+    ctx.spawn(|| {
+        while true {
+            local which := ctx.select([a.readable(), b.readable(), quit.source()])
+            if which == 0 { sumA += a.tryRecv().unwrap() as i32 }
+            else if which == 1 { sumB += b.tryRecv().unwrap() as i32 }
+            else { break }
+        }
+        ended = true
+    })
+    ctx.spawn(|| { for i in 1..=10 { a.send(i) } })
+    ctx.spawn(|| {
+        for i in 1..=10 {
+            b.send(i * 100)
+            ctx.sleepFor(1)
+        }
+        quit.set()
+    })
+    ctx.run()
+    expectEq(t, sumA as i64, 55)
+    expectEq(t, sumB as i64, 5500)
+    expectTrue(t, ended)
+}
+
+fn selectTimesOut(t: *T) {
+    local ctx := FiberContext()
+    local ch := Channel<i64>(&ctx, 1)
+    local which: i64 = 7
+    local inTime := true
+    ctx.spawn(|| { inTime = ctx.timeout(10, || { which = ctx.select([ch.readable()]) }) })
+    ctx.run()
+    expectEq(t, which, -1)
+    expectFalse(t, inTime)
+    expectTrue(t, ch.receivers.isEmpty())                // nothing left behind
+}
+
+fn mutexIsExclusiveAndFair(t: *T) {
+    local ctx := FiberContext()
+    local m := Mutex(&ctx)
+    local inside := 0
+    local most := 0
+    local order: i64 = 0
+    local (rt, mx, now, top, ord) = (&ctx, &m, &inside, &most, &order)
+    for id in 1..=4 {
+        ctx.spawn(move || {
+            mx.with(|| {
+                *now += 1
+                if *now > *top { *top = *now }
+                rt.sleepFor(1)
+                *ord = *ord * 10 + id
+                *now -= 1
+            })
+        })
+    }
+    local gaveUp := false
+    ctx.spawn(|| { gaveUp = !m.tryLockFor(1) })
+    ctx.run()
+    expectEq(t, most as i64, 1)
+    expectEq(t, order, 1234)
+    expectTrue(t, gaveUp)
+    expectFalse(t, m.held)
+}
+
+fn rwLock(t: *T) {
+    local ctx := FiberContext()
+    local l := RwLock(&ctx)
+    local (readers, most) = (0, 0)
+    local trail: i64 = 0
+    local (rt, lk, now, top, tr) = (&ctx, &l, &readers, &most, &trail)
+    for i in 0..3 {
+        ctx.spawn(move || {
+            lk.readLock()
+            *now += 1
+            if *now > *top { *top = *now }
+            rt.sleepFor(2)
+            *now -= 1
+            *tr = *tr * 10 + 1
+            lk.readUnlock()
+        })
+    }
+    ctx.spawn(|| {
+        l.writeLock()
+        expectEq(t, readers as i64, 0)
+        ctx.sleepFor(1)
+        trail = trail * 10 + 2
+        l.writeUnlock()
+    })
+    ctx.spawn(|| {                                       // came after the writer: goes after it
+        l.readLock()
+        trail = trail * 10 + 3
+        l.readUnlock()
+    })
+    ctx.run()
+    expectEq(t, most as i64, 3)
+    expectEq(t, trail, 11123)
+    expectTrue(t, l.readers == 0 && !l.writing)
+}
+
+fn semaphoreLimits(t: *T) {
+    local ctx := FiberContext()
+    local s := Semaphore(&ctx, 3)
+    local (now, most) = (0, 0)
+    local (rt, sm, n, top) = (&ctx, &s, &now, &most)
+    for i in 0..10 {
+        ctx.spawn(move || {
+            sm.acquire()
+            *n += 1
+            if *n > *top { *top = *n }
+            rt.sleepFor(1)
+            *n -= 1
+            sm.release()
+        })
+    }
+    ctx.run()
+    expectEq(t, most as i64, 3)
+    expectEq(t, s.available() as i64, 3)
+
+    // a big request that gives up lets the small one behind it through
+    local small := false
+    ctx.spawn(|| {
+        s.acquire(2)
+        ctx.sleepFor(200)
+        s.release(2)
+    })
+    ctx.spawn(|| { ctx.timeout(5, || { expectFalse(t, s.acquire(3)) }) })
+    ctx.spawn(|| {
+        local start := nowMs()
+        small = s.acquire(1) && nowMs() - start < 150
+        s.release(1)
+    })
+    ctx.run()
+    expectTrue(t, small)
+    expectEq(t, s.available() as i64, 3)
+}
+
+fn signals(t: *T) {
+    local ctx := FiberContext()
+    local e := Event(&ctx)
+    local n := Notify(&ctx)
+    local wg := WaitGroup(&ctx)
+    local b := Barrier(&ctx, 3)
+    local (woken, leaders, finished) = (0, 0, false)
+    local (ev, w, bar, grp, lead) = (&e, &woken, &b, &wg, &leaders)
+    wg.add(3)
+    for i in 0..3 {
+        ctx.spawn(move || {
+            ev.wait()
+            *w += 1
+            if bar.wait() { *lead += 1 }
+            if bar.wait() { *lead += 1 }                 // reusable
+            grp.done()
+        })
+    }
+    ctx.spawn(|| {
+        n.notifyOne()                                    // kept
+        expectTrue(t, n.wait())
+        expectEq(t, woken as i64, 0)
+        e.set()
+        finished = wg.wait()
+        expectEq(t, woken as i64, 3)
+    })
+    ctx.run()
+    expectTrue(t, finished)
+    expectEq(t, leaders as i64, 2)
+}
+
+fn oneshotAndWatch(t: *T) {
+    local ctx := FiberContext()
+    local o := Oneshot<String>(&ctx)
+    local w := Watch<String>(&ctx, String("v1"))
+    local got := String()
+    local seen := String()
+    ctx.spawn(|| {
+        got = o.recv().unwrap()
+        expectTrue(t, o.recv().isNone())
+    })
+    ctx.spawn(|| {
+        local version: u64 = 0
+        while w.changed(&version) {
+            seen.append(w.get())
+            if w.get().equals("v3") { break }
+        }
+    })
+    ctx.spawn(|| {
+        ctx.yieldNow()
+        expectTrue(t, o.send(String("once")))
+        expectFalse(t, o.send(String("twice")))
+        w.set(String("skipped"))
+        w.set(String("v2"))
+        ctx.yieldNow()
+        w.set(String("v3"))
+    })
+    ctx.run()
+    expectEqStr(t, got.asStr(), "once")
+    expectEqStr(t, seen.asStr(), "v1v2v3")
+}
+
+fn broadcast(t: *T) {
+    local ctx := FiberContext()
+    local b := Broadcast<String>(&ctx, 2)
+    {
+        local fast := b.subscribe()
+        local slow := b.subscribe()
+        local (a, c) = (String(), String())
+        ctx.spawn(|| { for s in fast { a.append(&s) } })
+        ctx.spawn(|| {
+            for i in 0..4 {
+                expectEq(t, b.send(String(i == 0 ? "a" : i == 1 ? "b" : i == 2 ? "c" : "d")) as i64, 2)
+                ctx.yieldNow()
+            }
+            b.close()
+        })
+        ctx.run()
+        ctx.spawn(|| { for s in slow { c.append(&s) } })
+        ctx.run()
+        expectEqStr(t, a.asStr(), "abcd")
+        expectEqStr(t, c.asStr(), "cd")
+        expectEq(t, slow.lost() as i64, 2)
+    }
+    expectEq(t, b.feeds.length() as i64, 0)
+}
+
+fn futures(t: *T) {
+    local ctx := FiberContext()
+    local answer: i64 = 0
+    local text := String()
+    ctx.spawn(|| {
+        local a := Future<i64>(&ctx)
+        local s := Future<String>(&ctx)
+        a.spawn(|| {
+            ctx.sleepFor(2)
+            return 41 as i64
+        })
+        s.spawn(|| String("done"))
+        answer = a.get().unwrap() + 1
+        text = s.get().unwrap()
+        expectTrue(t, s.get().isNone())
+        local idle := Future<i64>(&ctx)
+        idle.spawn(|| {
+            ctx.sleepFor(60000)
+            return 1 as i64
+        })
+    })                                                   // `idle` is cancelled here
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start < 1000)
+    expectEq(t, answer, 42)
+    expectEqStr(t, text.asStr(), "done")
+}
+
+fn intervalKeepsTheBeat(t: *T) {
+    local ctx := FiberContext()
+    local took: i64 = 0
+    ctx.spawn(|| {
+        local start := nowMs()
+        local beat := Interval(&ctx, 60)
+        for i in 0..4 {
+            beat.tick()
+            ctx.sleepFor(30)                             // the work does not move the beat
+        }
+        took = nowMs() - start
+    })
+    ctx.run()
+    expectTrue(t, took >= 268 && took < 350)             // 4 * 60 + 30; the work added to each beat would make it 360
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "channel: try, close, iterate, unbounded", channelBasics)
+    test(&s, "select takes what is ready", selectTakesWhatIsReady)
+    test(&s, "select ends at a timeout", selectTimesOut)
+    test(&s, "Mutex is exclusive and fair", mutexIsExclusiveAndFair)
+    test(&s, "RwLock: readers share, writers go in turn", rwLock)
+    test(&s, "Semaphore limits and survives a give-up", semaphoreLimits)
+    test(&s, "Event, Notify, WaitGroup, Barrier", signals)
+    test(&s, "Oneshot and Watch", oneshotAndWatch)
+    test(&s, "Broadcast drops the oldest for a slow subscriber", broadcast)
+    test(&s, "Future returns a value and cancels on drop", futures)
+    test(&s, "Interval keeps the beat", intervalKeepsTheBeat)
+    return suiteRun(&s)
+}
