@@ -19,7 +19,7 @@ function can suspend.
 | `channel` | `Channel<T>` (bounded or `UNBOUNDED`), `Oneshot<T>`, `Broadcast<T>`, `Watch<T>` |
 | `shared` | `SharedChannel<T>` between fibers of different threads |
 | `sync` | `Mutex`, `RwLock`, `Semaphore`, `Event`, `Notify`, `WaitGroup`, `Barrier`, `Interval` |
-| `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `UdpSocket`, `listenTcp`, `connectTcp`, `bindUdp` |
+| `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `TlsStream`, `TlsListener`, `UdpSocket`, `listenTcp`, `connectTcp`, `connectTls`, `listenTls`, `bindUdp` |
 | `http` | `HttpServer`: the router of `std/http`, or one of your own, with a fiber for each connection |
 | `blocking` | `blocking(&ctx, f)` runs a call that blocks on a pool of OS threads |
 | `context`, `stack` | The context switch, in assembly for x86-64 (System V, Windows) and arm64, and pooled stacks with guard pages |
@@ -87,7 +87,9 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 - The objects of `channel`, `sync`, `future` and `group` belong to one `FiberContext`. Only `SharedChannel`, `postRemote`
   and `stop` cross threads.
 - `connectTcp` tries the addresses of a name one after the other, and a timeout does not cut the DNS lookup short.
-- There is no TLS on fibers yet: the TLS of xl-std blocks the thread.
+- TLS on fibers (`connectTls`, `listenTls`) verifies the certificate chain and the host name against the system roots. A
+  cancellation or timeout that interrupts a TLS record breaks that stream (`ERR_TLS` from then on). A server's `accept` runs
+  the handshake on the calling fiber, so accept in a loop and spawn a fiber for each connection.
 - A fiber that computes for long without waiting holds up its context; call `yieldNow` or use `blocking`.
 - On Windows only sockets are watched; pipes are retried every millisecond.
 - A fiber's stack is 256 KiB and does not grow (`ctx.stackSize` changes it for new fibers).

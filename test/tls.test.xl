@@ -1,0 +1,128 @@
+// TLS on fibers: a client and a server on the loopback interface. Each test makes its own certificate with openssl.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, format
+from "std/os/process" import id, Command
+from "std/tls/truststore" import trustSetBundle
+from "../src/runtime" import FiberContext
+from "../src/net" import connectTls, listenTls, TlsListener, ERR_CERT
+from "../src/fiber" import ERR_TIMED_OUT
+
+/// A self-signed certificate for `localhost` in `dir`, as `dir/cert.pem` and `dir/key.pem`. False when openssl fails.
+fn makeCert(dir: *String) -> bool {
+    local c := Command(String("sh"))
+    c.arg(String("-c"))
+    c.arg(String("mkdir -p \"$1\" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("sh"))
+    c.arg(dir.clone())
+    if c.start().isSome() { return false }
+    return c.wait().success
+}
+
+/// A TLS server on a free loopback port, with the certificate of `dir`.
+fn serverIn(ctx: *FiberContext, dir: *String) -> TlsListener {
+    return listenTls(ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir)).unwrap()
+}
+
+/// The client refuses a certificate that no trusted root signed.
+fn untrusted(t: *T) {
+    local dir := format("/tmp/xl-fiber-tls-{}-untrusted", id())
+    expectTrue(t, makeCert(&dir))
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local (rt, port) = (&ctx, l.port())
+    ctx.spawn(|| {
+        expectTrue(t, l.accept().isErr())
+    })
+    ctx.spawn(|| {
+        expectEq(t, connectTls(rt, String("localhost"), port).unwrapErr() as i64, ERR_CERT as i64)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Round trip, and 300 KB sent by the client, over a certificate the test trusts.
+fn roundTrip(t: *T) {
+    local dir := format("/tmp/xl-fiber-tls-{}-trusted", id())
+    expectTrue(t, makeCert(&dir))
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local (rt, port) = (&ctx, l.port())
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        local line := String()
+        expectEq(t, s.readExact(&line, 4).unwrap() as i64, 4)
+        expectEqStr(t, line.asStr(), "ping")
+        local big := String()
+        expectEq(t, s.readExact(&big, 300000).unwrap() as i64, 300000)
+        expectEq(t, big.length() as i64, 300000)
+        expectEq(t, s.write(String("pong\n")).unwrap() as i64, 5)
+    })
+    ctx.spawn(|| {
+        local c := connectTls(rt, String("localhost"), port).unwrap()
+        expectTrue(t, c.peer().isSome())
+        c.write(String("ping"))
+        local blob := String(300000 as usize, b'x')
+        c.write(&blob)
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "pong")
+        c.close()
+        expectFalse(t, c.isOpen())
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// The certificate is for `localhost`, so a connection to the address 127.0.0.1 is refused.
+fn wrongName(t: *T) {
+    local dir := format("/tmp/xl-fiber-tls-{}-name", id())
+    expectTrue(t, makeCert(&dir))
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local (rt, port) = (&ctx, l.port())
+    ctx.spawn(|| {
+        expectTrue(t, l.accept().isErr())
+    })
+    ctx.spawn(|| {
+        expectEq(t, connectTls(rt, String("127.0.0.1"), port).unwrapErr() as i64, ERR_CERT as i64)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A wait for the next data that a timeout ends leaves the connection usable: the data comes later and is read.
+fn idleTimeout(t: *T) {
+    local dir := format("/tmp/xl-fiber-tls-{}-idle", id())
+    expectTrue(t, makeCert(&dir))
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local (rt, port) = (&ctx, l.port())
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        rt.sleepFor(60)
+        s.write(String("late\n"))
+    })
+    ctx.spawn(|| {
+        local c := connectTls(rt, String("localhost"), port).unwrap()
+        local early := rt.timeout(20, || {
+            local r := c.readLine(80)
+            expectTrue(t, r.isErr())
+            expectEq(t, r.isErr() ? r.unwrapErr() as i64 : 0, ERR_TIMED_OUT as i64)
+        })
+        expectFalse(t, early)
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "late")
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "an untrusted certificate is refused", untrusted)
+    test(&s, "round trip and 300 KB over TLS", roundTrip)
+    test(&s, "a host name that the certificate lacks is refused", wrongName)
+    test(&s, "a timeout while waiting for data keeps the stream", idleTimeout)
+    return suiteRun(&s)
+}
