@@ -1,0 +1,356 @@
+// TCP and UDP for fibers (tokio::net). Every call that has to wait suspends the fiber only, ends early when the task is cancelled or
+// out of time, and reports failure as `Result.Err(code)`: a negative OS error, or one of the ERR_ codes (fiber.xl and below).
+//
+// One fiber may read and another one write the same connection at once. `close` from any fiber of the context ends their waits.
+from "std" import String, IpAddr, parseIp, dnsResolve, panic
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/sys" import sysTcpSocket, sysUdpSocket, sysListen, sysConnect, sysTcpAccept, sysLocalAddr, sysPeerAddr, sysRead, sysWrite
+from "std/sys" import sysClose, sysSetNonBlocking, sysWouldBlock, sysSocketError, sysShutdownWrite, sysBind, sysSendTo, sysRecvFrom
+from "blocking" import blocking
+from "fiber" import Fiber, ERR_CLOSED
+from "runtime" import FiberContext
+
+export define ERR_END = -1000004            // the peer ended the stream before all that was asked for came
+export define ERR_TOO_LONG = -1000005       // no line end within the limit
+export define ERR_NOT_FOUND = -1000006      // the host name has no address
+export define ERR_ADDRESS = -1000007        // not an IP address
+
+define CHUNK = 16384                        // bytes asked from the OS at once
+define DATAGRAM = 65535                     // the most a UDP datagram can hold
+
+/// A socket and the fibers that wait on it, one for each direction.
+class Socket {
+    ctx: *FiberContext
+    fd: i32                 // -1 once closed
+    borrowed: bool          // someone else closes the descriptor
+    reader: *Fiber
+    writer: *Fiber
+
+    fn init(self, ctx: *FiberContext, fd: i32) {
+        self.ctx = ctx
+        self.fd = fd
+    }
+
+    fn drop(self) { self.close() }
+
+    fn close(self) {
+        if self.fd < 0 { return }
+        local fd := self.fd
+        self.fd = -1
+        self.ctx.wakeClosed(self.reader, self.writer)
+        if !self.borrowed { sysClose(fd) }
+    }
+
+    /// Suspends until the socket is worth another try: 0, or an error.
+    fn await(self, write: bool) -> i32 {
+        local slot: **Fiber = write ? &self.writer : &self.reader
+        if *slot != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
+        *slot = self.ctx.running()
+        local r := self.ctx.awaitIo(self.fd, write)
+        *slot = nil
+        return self.fd < 0 ? ERR_CLOSED : r as i32      // closed after the wake-up: the descriptor may be someone else's by now
+    }
+
+    fn port(self) -> u16 {
+        local ip := IpAddr { bytes: [0; 16], zone: 0, v6: false }
+        local port := self.fd < 0 ? 0 : sysLocalAddr(self.fd, &ip)
+        return port < 0 ? 0 : port as u16
+    }
+}
+
+/// A TCP connection. What was received and not yet asked for is buffered, so `read`, `readExact` and `readLine` mix freely.
+export class TcpStream {
+    sock: Socket
+    ahead: String           // received, from `taken` on not yet handed out
+    taken: usize
+
+    fn init(self, ctx: *FiberContext, fd: i32) { self.sock = Socket(ctx, fd) }
+
+    /// Appends at least one and at most `max` bytes to `out`. How many; 0 at the end of the stream.
+    fn read(self, out: *String, max: usize) -> Result<usize, i32> {
+        if self.buffered() == 0 {
+            local r := self.fill()
+            if r <= 0 { return r == 0 ? Result.Ok(0) : Result.Err(r) }
+        }
+        return Result.Ok(self.take(out, max))
+    }
+
+    /// Appends exactly `n` bytes. `ERR_END` when the stream ends before; what came is in `out` then.
+    fn readExact(self, out: *String, n: usize) -> Result<usize, i32> {
+        local left := n
+        while left > 0 {
+            if self.buffered() == 0 {
+                local r := self.fill()
+                if r <= 0 { return Result.Err(r == 0 ? ERR_END : r) }
+            }
+            left -= self.take(out, left)
+        }
+        return Result.Ok(n)
+    }
+
+    /// The next line, without its `\n` or `\r\n`; None at the end of the stream. A last line without an end counts. `ERR_TOO_LONG` when
+    /// it is longer than `max` bytes, so that a peer cannot fill the memory.
+    fn readLine(self, max: usize) -> Result<Option<String>, i32> {
+        local seen := self.taken
+        while true {
+            while seen < self.ahead.length() && self.ahead.at(seen) != b'\n' { seen++ }
+            local n := seen - self.taken
+            local found := seen < self.ahead.length()
+            if n > max + 1 || (found && n > max && self.ahead.at(seen - 1) != b'\r') { return Result.Err(ERR_TOO_LONG) }
+            if found { return Result.Ok(Option.Some(self.line(n, 1))) }
+            local before := self.taken
+            local r := self.fill()
+            seen -= before - self.taken             // `fill` may have moved the buffer to the front
+            if r < 0 { return Result.Err(r) }
+            if r == 0 {
+                if n == 0 { return Result.Ok(Option.None) }
+                return Result.Ok(Option.Some(self.line(n, 0)))
+            }
+        }
+        return Result.Err(ERR_CLOSED)
+    }
+
+    /// Appends everything until the end of the stream. How many bytes.
+    fn readAll(self, out: *String) -> Result<usize, i32> {
+        local total := self.take(out, self.buffered())
+        while true {
+            local r := self.fill()
+            if r < 0 { return Result.Err(r) }
+            if r == 0 { break }
+            total += self.take(out, self.buffered())
+        }
+        return Result.Ok(total)
+    }
+
+    /// Sends all of `data`, suspending while the peer is slow to take it.
+    fn write(self, data: *String) -> Result<usize, i32> {
+        local (from0, n) = (data.cstr() as usize, data.length())
+        local done: usize = 0
+        while done < n {
+            if self.sock.fd < 0 { return Result.Err(ERR_CLOSED) }
+            local r := sysWrite(self.sock.fd, (from0 + done) as *u8, n - done)
+            if r >= 0 {
+                done += r as usize
+                continue
+            }
+            if !sysWouldBlock(r as i64) { return Result.Err(r as i32) }
+            local w := self.sock.await(true)
+            if w != 0 { return Result.Err(w) }
+        }
+        return Result.Ok(n)
+    }
+
+    fn write(self, data: String) -> Result<usize, i32> { return self.write(&data) }
+
+    /// Ends sending: the peer reads the end of the stream, and what it still sends can be read here.
+    fn finish(self) -> bool { return self.sock.fd >= 0 && sysShutdownWrite(self.sock.fd) == 0 }
+
+    /// Closes the connection, which `drop` does too.
+    fn close(self) { self.sock.close() }
+
+    fn isOpen(self) -> bool { return self.sock.fd >= 0 }
+    fn localPort(self) -> u16 { return self.sock.port() }
+
+    /// Address and port of the peer.
+    fn peer(self) -> Option<(IpAddr, u16)> {
+        local ip := IpAddr { bytes: [0; 16], zone: 0, v6: false }
+        local port := self.sock.fd < 0 ? -1 : sysPeerAddr(self.sock.fd, &ip)
+        if port < 0 { return Option.None }
+        return Option.Some((ip, port as u16))
+    }
+
+    fn buffered(self) -> usize { return self.ahead.length() - self.taken }
+
+    fn take(self, out: *String, max: usize) -> usize {
+        local n := self.buffered() < max ? self.buffered() : max
+        out.append(self.ahead.asStr()[self.taken..self.taken + n])
+        self.taken += n
+        if self.buffered() == 0 {
+            self.ahead.clear()
+            self.taken = 0
+        }
+        return n
+    }
+
+    fn line(self, n: usize, ending: usize) -> String {
+        local s := String()
+        self.take(&s, n)
+        if ending == 1 {
+            local end := String()
+            self.take(&end, 1)
+            if s.endsWith("\r") { return s.slice(0, s.length() - 1) }
+        }
+        return s
+    }
+
+    /// Receives more into `ahead`: how much, 0 at the end of the stream, or an error.
+    fn fill(self) -> i32 {
+        if self.taken > 0 {
+            self.ahead = self.ahead.slice(self.taken, self.buffered())
+            self.taken = 0
+        }
+        self.ahead.reserve(self.ahead.length() + CHUNK)
+        while true {
+            if self.sock.fd < 0 { return ERR_CLOSED }
+            local r := sysRead(self.sock.fd, &self.ahead.ptr[self.ahead.len], CHUNK)     // straight into the String, uncopied
+            if r >= 0 {
+                self.ahead.len += r as usize
+                self.ahead.ptr[self.ahead.len] = 0
+                return r as i32
+            }
+            if !sysWouldBlock(r as i64) { return r as i32 }
+            local w := self.sock.await(false)
+            if w != 0 { return w }
+        }
+        return ERR_CLOSED
+    }
+}
+
+/// Accepts TCP connections.
+export class TcpListener {
+    sock: Socket
+
+    fn init(self, ctx: *FiberContext, fd: i32) { self.sock = Socket(ctx, fd) }
+
+    /// The next connection, suspending until there is one.
+    fn accept(self) -> Result<TcpStream, i32> {
+        while true {
+            if self.sock.fd < 0 { return Result.Err(ERR_CLOSED) }
+            local fd := sysTcpAccept(self.sock.fd)
+            if fd >= 0 {
+                sysSetNonBlocking(fd, true)
+                return Result.Ok(TcpStream(self.sock.ctx, fd))
+            }
+            if !sysWouldBlock(fd as i64) { return Result.Err(fd) }
+            local w := self.sock.await(false)
+            if w != 0 { return Result.Err(w) }
+        }
+        return Result.Err(ERR_CLOSED)
+    }
+
+    /// The same listening socket for a context of another thread, so that the threads of a Runtime accept from one port. This listener
+    /// must outlive the result, which has to be used and dropped on the thread of `ctx`; closing one does not end the waits of the other.
+    fn share(self, ctx: *FiberContext) -> TcpListener {
+        local l := TcpListener(ctx, self.sock.fd)
+        l.sock.borrowed = true
+        return l
+    }
+
+    /// The port it listens on; useful after listening on port 0.
+    fn port(self) -> u16 { return self.sock.port() }
+    fn close(self) { self.sock.close() }
+}
+
+/// Listens on `address` ("127.0.0.1", "::1"; "::" for every IPv6 and IPv4 address of the host). Port 0 lets the OS choose.
+export fn listenTcp(ctx: *FiberContext, address: String, port: u16) -> Result<TcpListener, i32> {
+    local ip := parseIp(&address)
+    if ip.isNone() { return Result.Err(ERR_ADDRESS) }
+    local at := ip.unwrap()
+    local fd := sysTcpSocket(at.v6)
+    if fd < 0 { return Result.Err(fd) }
+    local r := sysListen(fd, &at, port)
+    if r != 0 || !sysSetNonBlocking(fd, true) {
+        sysClose(fd)
+        return Result.Err(r != 0 ? r : -1)
+    }
+    return Result.Ok(TcpListener(ctx, fd))
+}
+
+/// Connects to `host`, a name or an IP address, trying its addresses in turn. Put it in `ctx.timeout` to bound how long that takes
+/// (a name is looked up on another thread, and that part is not cut short).
+export fn connectTcp(ctx: *FiberContext, host: String, port: u16) -> Result<TcpStream, i32> {
+    local addrs := Vec<IpAddr>()
+    local literal := parseIp(&host)
+    if literal.isSome() {
+        addrs.push(literal.unwrap())
+    } else {
+        blocking(ctx, || { addrs = dnsResolve(&host) })
+    }
+    local failure: i32 = ERR_NOT_FOUND
+    for ip in addrs {
+        local fd := sysTcpSocket(ip.v6)
+        if fd < 0 {
+            failure = fd
+            continue
+        }
+        local s := TcpStream(ctx, fd)
+        sysSetNonBlocking(fd, true)
+        local r := sysConnect(fd, ip, port)
+        if sysWouldBlock(r as i64) {
+            r = s.sock.await(true)
+            if r != 0 { return Result.Err(r) }          // interrupted: the other addresses are not tried either
+            r = sysSocketError(fd)
+        }
+        if r == 0 { return Result.Ok(s) }
+        failure = r
+    }
+    return Result.Err(failure)
+}
+
+/// A received datagram and who sent it.
+export class Datagram {
+    data: String
+    ip: IpAddr
+    port: u16
+
+    fn init(self, data: String, ip: IpAddr, port: u16) {
+        self.data = data
+        self.ip = ip
+        self.port = port
+    }
+}
+
+export class UdpSocket {
+    sock: Socket
+
+    fn init(self, ctx: *FiberContext, fd: i32) { self.sock = Socket(ctx, fd) }
+
+    /// Sends one datagram.
+    fn sendTo(self, data: *String, ip: *IpAddr, port: u16) -> Result<usize, i32> {
+        while true {
+            if self.sock.fd < 0 { return Result.Err(ERR_CLOSED) }
+            local r := sysSendTo(self.sock.fd, data.cstr(), data.length(), ip, port)
+            if r >= 0 { return Result.Ok(r as usize) }
+            if !sysWouldBlock(r as i64) { return Result.Err(r as i32) }
+            local w := self.sock.await(true)
+            if w != 0 { return Result.Err(w) }
+        }
+        return Result.Err(ERR_CLOSED)
+    }
+
+    /// The next datagram, suspending until there is one.
+    fn recvFrom(self) -> Result<Datagram, i32> {
+        local ip := IpAddr { bytes: [0; 16], zone: 0, v6: false }
+        local port: u16 = 0
+        local buf := String(DATAGRAM as usize, 0 as u8)
+        while true {
+            if self.sock.fd < 0 { return Result.Err(ERR_CLOSED) }
+            local r := sysRecvFrom(self.sock.fd, buf.cstr(), DATAGRAM, &ip, &port)
+            if r >= 0 { return Result.Ok(Datagram(buf.slice(0, r as usize), ip, port)) }
+            if !sysWouldBlock(r as i64) { return Result.Err(r as i32) }
+            local w := self.sock.await(false)
+            if w != 0 { return Result.Err(w) }
+        }
+        return Result.Err(ERR_CLOSED)
+    }
+
+    fn port(self) -> u16 { return self.sock.port() }
+    fn close(self) { self.sock.close() }
+}
+
+/// A UDP socket on `address`; port 0 lets the OS choose.
+export fn bindUdp(ctx: *FiberContext, address: String, port: u16) -> Result<UdpSocket, i32> {
+    local ip := parseIp(&address)
+    if ip.isNone() { return Result.Err(ERR_ADDRESS) }
+    local at := ip.unwrap()
+    local fd := sysUdpSocket(at.v6)
+    if fd < 0 { return Result.Err(fd) }
+    local r := sysBind(fd, &at, port)
+    if r != 0 || !sysSetNonBlocking(fd, true) {
+        sysClose(fd)
+        return Result.Err(r != 0 ? r : -1)
+    }
+    return Result.Ok(UdpSocket(ctx, fd))
+}
