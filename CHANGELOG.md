@@ -1,0 +1,16 @@
+# Changelog
+
+## 0.1.0 (2026-12-25)
+
+
+### Features
+
+* cancellation, timeouts, select, task groups, futures and synchronisation ([fdcf460](https://github.com/hasirciogluhq/xl-fiber/commit/fdcf4608fae812057d059b727942bdec3b62def3))
+* **http:** an HTTP server with a fiber for each connection ([ef81a2c](https://github.com/hasirciogluhq/xl-fiber/commit/ef81a2c685455baa733526f58b7196ee1b1be767))
+* **net:** TCP and UDP for fibers ([38f6fb0](https://github.com/hasirciogluhq/xl-fiber/commit/38f6fb0c488a6fcf278a797b3f812378f2f02661))
+* Runtime on several threads, a pool for blocking calls and SharedChannel ([662ba16](https://github.com/hasirciogluhq/xl-fiber/commit/662ba1656efe21228d0d08c839224a1abf492a6a))
+
+
+### Bug Fixes
+
+* **context:** the switch assembles with the current xlc ([3b8adb7](https://github.com/hasirciogluhq/xl-fiber/commit/3b8adb711424ad8686cba024796f040ffcd0f45f))
