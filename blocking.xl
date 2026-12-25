@@ -1,0 +1,78 @@
+// Calls that block the OS thread (a DNS lookup, a file, a long computation) from a fiber: tokio's spawn_blocking.
+//
+//     local text := String()
+//     blocking(&ctx, || { text = readWholeFile(&path) })
+//
+// The call runs on a thread of a pool the whole process shares, while the other fibers go on. The pool starts empty and grows when
+// every thread is busy; its threads stay for the next call and end with the process.
+from "std" import Mutex, Cond, mutexLock, mutexUnlock, condWait, condSignal, threadStart, threadValid, threadDetach
+from "runtime" import FiberContext, Signal
+
+define MAX_THREADS = 256            // calls beyond that wait for a free thread
+
+/// One call. It lives on the stack of the fiber that waits for it.
+struct Call { run: fn(*void), arg: *void, next: *Call, finished: Signal }
+
+global lock: Mutex
+global arrived: Cond
+global first: *Call
+global last: *Call
+global queued: usize
+global idle: usize
+global threads: usize
+
+/// Runs `f()` on another OS thread and suspends the fiber until it has returned. A cancellation or timeout does not cut this wait
+/// short, as `f` may use what the fiber owns; it takes effect at the next one. `f` must not use the FiberContext, and has the
+/// 256 KiB stack of a std thread.
+export fn blocking<F>(ctx: *FiberContext, f: F) {
+    local call := Call { run: invoke<F>, arg: &f as *void, next: nil, finished: Signal { } }
+    call.finished.prepare(ctx.running())
+    // Through `usize`, because the compiler refuses to put the address of a local in a global (E0767). It is safe here: this
+    // function returns only after the pool has let go of `call`.
+    if !enqueue(&call as usize as *Call) {      // no thread to be had: better late than never
+        f()
+        return
+    }
+    ctx.shield(|| { ctx.waitSignal(&call.finished) })
+}
+
+fn invoke<F>(p: *void) {
+    local f := p as *F
+    (*f)()
+}
+
+/// False when there is no thread that could ever run the call.
+fn enqueue(call: *Call) -> bool {
+    mutexLock(&lock)
+    if queued >= idle && threads < MAX_THREADS {
+        local t := threadStart(work, nil)
+        if threadValid(t) {
+            threadDetach(t)
+            threads++
+        }
+    }
+    local ok := threads > 0
+    if ok {
+        if first == nil { first = call } else { last.next = call }
+        last = call
+        queued++
+        condSignal(&arrived)
+    }
+    mutexUnlock(&lock)
+    return ok
+}
+
+fn work(unused: *void) {
+    while true {
+        mutexLock(&lock)
+        idle++
+        while first == nil { condWait(&arrived, &lock) }
+        idle--
+        local call := first
+        first = call.next
+        queued--
+        mutexUnlock(&lock)
+        call.run(call.arg)
+        call.finished.fire()            // the call is gone after this
+    }
+}
