@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.1.0...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* **http:** serve any router, and end idle connections as soon as the server closes ([f3699a9](https://github.com/hasirciogluhq/xl-fiber/commit/f3699a9ea6610caf78ca7a05688dfbdbf03a66c2))
+
 ## 0.1.0 (2026-12-25)
 
 
