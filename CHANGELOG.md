@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.2.1...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* TLS, Unix domain sockets and parallel connects ([#10](https://github.com/hasirciogluhq/xl-fiber/issues/10)) ([9578af3](https://github.com/hasirciogluhq/xl-fiber/commit/9578af3fb292e4b5ff52465ef82b6e4c373d9e78))
+
 ## [0.2.1](https://github.com/hasirciogluhq/xl-fiber/compare/v0.2.0...v0.2.1) (2026-12-25)
 
 
