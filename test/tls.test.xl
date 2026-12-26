@@ -12,6 +12,7 @@ from "../src/net" import ERR_CERT, ERR_TLS, ERR_END, ERR_TOO_LONG, ERR_TRUNCATED
 from "../src/fiber" import ERR_CLOSED, ERR_CANCELLED, ERR_TIMED_OUT
 from "../src/group" import TaskGroup
 from "../src/multi" import Runtime
+from "../src/park" import Woke
 
 /// A self-signed certificate for `name` in `dir`, as `dir/cert.pem` and `dir/key.pem`. False when openssl fails. `dir` is relative:
 /// the /tmp of Git Bash is another directory than that of a Windows program. MSYS_NO_PATHCONV keeps it from taking /CN for a path.
@@ -873,6 +874,117 @@ fn writingSlicesOverTls(t: *T) {
     expectTrue(t, done)
 }
 
+fn number(why: Woke) -> i64 {
+    switch why {
+        case Woke.Ready { return 1 }
+        case Woke.Closed { return 2 }
+        case Woke.TimedOut { return 3 }
+        case Woke.Stopped { return 4 }
+    }
+}
+
+/// Parks `s` and notes in `told` what comes: the reason, after ten times what came before.
+fn keep(s: *TlsStream, ms: i64, told: *i64) { s.park(ms, move |why: Woke| { *told = *told * 10 + number(why) }) }
+
+/// A parked TLS connection: data that is decrypted already runs the closure at once, a ticket alone does not, then data,
+/// close_notify, a bare close, the deadline and `shutdown` each arrive once.
+fn parkedOverTls(t: *T) {
+    local dir := trusted(t, "park")
+    local creds := TlsCredentials { }
+    local cert := format("{}/cert.pem", &dir)
+    local key := format("{}/key.pem", &dir)
+    expectEq(t, tlsLoadCredentials(&creds, cert.cstr(), key.cstr()) as i64, TLS_OK as i64)
+    local ctx := FiberContext()
+    local plain := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local l := serverIn(&ctx, &dir)
+    local done := false
+    local (stopped, late) = (0 as i64, 0 as i64)
+    local (last, unread) = (new TlsStream(nil), new TlsStream(nil))
+    ctx.spawn(|| {
+        local wire: *Wire = nil
+        local conn := TlsConn { }
+        local shake := ctx.spawn(|| {
+            wire = new Wire(plain.accept().unwrap())
+            local over: TlsTransport = wire
+            local config := TlsServerConfig(&creds)
+            expectEq(t, tlsServerOverWith(&conn, over, &config) as i64, TLS_OK as i64)
+        })
+        local c := new TlsStream(nil)
+        *c = dial(&ctx, plain.port())
+        shake.join()
+        local told: i64 = 0
+        local got := String()
+        say(&conn, "one\ntwo\n")
+        ctx.sleepFor(20)
+        expectEqStr(t, c.readLine(10).unwrap().unwrap().asStr(), "one")
+        keep(c, 1000, &told)                                             // "two" is decrypted: nothing comes to the socket
+        ctx.sleepFor(5)
+        expectEq(t, told, 1)
+        expectEqStr(t, c.readLine(10).unwrap().unwrap().asStr(), "two")
+
+        told = 0
+        keep(c, 1000, &told)
+        sendTicket(&conn)
+        ctx.sleepFor(20)
+        expectEq(t, told, 0)                                             // still parked
+        say(&conn, "three")
+        ctx.sleepFor(20)
+        expectEq(t, told, 1)
+        expectEq(t, c.readExact(&got, 5).unwrap() as i64, 5)
+        expectEqStr(t, got.asStr(), "three")
+
+        told = 0
+        sendTicket(&conn)                                                 // here before the parking
+        ctx.sleepFor(20)
+        keep(c, 30, &told)
+        ctx.sleepFor(60)
+        expectEq(t, told, 3)
+
+        told = 0
+        keep(c, 1000, &told)
+        tlsClose(&conn)
+        ctx.sleepFor(20)
+        expectEq(t, told, 2)
+        wire.tcp.close()
+        delete wire
+        delete c
+
+        local server := ctx.spawn(|| {
+            local a := l.accept().unwrap()
+            a.link.tcp.close()                                           // without close_notify
+            *unread = l.accept().unwrap()
+            *last = l.accept().unwrap()
+        })
+        local a := new TlsStream(nil)
+        *a = dial(&ctx, l.port())
+        local b := new TlsStream(nil)
+        *b = dial(&ctx, l.port())
+        local d := new TlsStream(nil)
+        *d = dial(&ctx, l.port())
+        server.join()
+        told = 0
+        keep(a, 1000, &told)
+        ctx.sleepFor(20)
+        expectEq(t, told, 2)
+        keep(b, 30, &late)
+        ctx.sleepFor(60)
+        keep(d, 60000, &stopped)
+        ctx.cancelAll()
+        ctx.shield(|| { ctx.sleepFor(20) })
+        delete a
+        delete b
+        delete d
+        done = true
+    })
+    ctx.run()
+    expectTrue(t, done)
+    expectEq(t, late, 3)
+    expectEq(t, stopped, 4)
+    delete last
+    delete unread
+    tlsFreeCredentials(&creds)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -898,5 +1010,6 @@ fn writingSlicesOverTls(t: *T) {
     test(&s, "peerState takes in tickets and key updates", peerStateOverTickets)
     test(&s, "peerState of an ended stream", peerStateOfAnEndedStream)
     test(&s, "write of a str slice", writingSlicesOverTls)
+    test(&s, "a parked connection", parkedOverTls)
     return suiteRun(&s)
 }

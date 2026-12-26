@@ -12,9 +12,14 @@ from "std/collections/result" import Result
 from "std/sys" import sysTcpSocket, sysUdpSocket, sysListen, sysConnect, sysTcpAccept, sysLocalAddr, sysPeerAddr, sysRead, sysWrite
 from "std/sys" import sysClose, sysSetNonBlocking, sysWouldBlock, sysSocketError, sysShutdownWrite, sysBind, sysSendTo, sysRecvFrom
 from "std/sys" import sysSetNoDelay
+#if os == "windows"
+from "std/sys" import socketOf
+#endif
 from "blocking" import blocking
 from "fiber" import Fiber, ERR_CLOSED, ERR_CANCELLED, ERR_TIMED_OUT
 from "runtime" import FiberContext
+from "park" import Parked, Woke
+from "fiber" import Wake
 from "channel" import Channel, UNBOUNDED
 from "group" import TaskGroup
 
@@ -29,6 +34,29 @@ export define ERR_TRUNCATED = -1000011      // a TLS stream ended without close_
 define CHUNK = 16384                        // bytes asked from the OS at once
 define DATAGRAM = 65535                     // the most a UDP datagram can hold
 
+#if os == "windows"
+@library("ws2_32") declare fn shutdown(s: u64, how: i32) -> i32
+#elif os == "macos"
+define SYS_SHUTDOWN = 134                   // the syscall tables, as in std/sys/sock.xl
+#elif arch == "x86_64"
+define SYS_SHUTDOWN = 48
+#elif arch == "aarch64"
+define SYS_SHUTDOWN = 210
+#elif arch == "arm"
+define SYS_SHUTDOWN = 293
+#else
+define SYS_SHUTDOWN = 373                   // i386
+#endif
+
+/// Ends receiving on `fd` (SHUT_RD, SD_RECEIVE on Windows: 0 both). std has only the call for the sending side.
+fn shutdownReceive(fd: i32) -> bool {
+#if os == "windows"
+    return shutdown(socketOf(fd), 0) == 0
+#else
+    return syscall(SYS_SHUTDOWN, fd, 0) == 0
+#endif
+}
+
 /// A socket and the fibers that wait on it, one for each direction.
 class Socket {
     ctx: *FiberContext
@@ -36,19 +64,34 @@ class Socket {
     borrowed: bool          // someone else closes the descriptor
     reader: *Fiber
     writer: *Fiber
+    parked: *Parked         // while the connection waits without a fiber
+    readShut: bool          // `shutdownRead`: nothing more is received
 
     fn init(self, ctx: *FiberContext, fd: i32) {
         self.ctx = ctx
         self.fd = fd
+        self.parked = nil
+        self.readShut = false
     }
 
     fn drop(self) { self.close() }
+
+    fn shutdownRead(self) -> bool {
+        if self.fd < 0 { return false }
+        self.readShut = true
+        local done := shutdownReceive(self.fd)
+        // Not every system wakes a wait for this.
+        if self.reader != nil && self.reader.parked { self.ctx.resume(self.reader, Wake.Ready) }
+        if self.parked != nil { self.ctx.unpark(self.parked, Woke.Closed) }
+        return done
+    }
 
     fn close(self) {
         if self.fd < 0 { return }
         local fd := self.fd
         self.fd = -1
         self.ctx.wakeClosed(self.reader, self.writer)
+        if self.parked != nil { self.ctx.unpark(self.parked, Woke.Closed) }
         if !self.borrowed { sysClose(fd) }
     }
 
@@ -56,6 +99,7 @@ class Socket {
     fn await(self, write: bool) -> i32 {
         local slot: **Fiber = write ? &self.writer : &self.reader
         if *slot != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
+        if !write && self.parked != nil { panic("xl-fiber: a parked connection is read by nobody until it is handed back") }
         *slot = self.ctx.running()
         local r := self.ctx.awaitIo(self.fd, write)
         *slot = nil
@@ -169,11 +213,16 @@ export class TcpStream {
     /// Turns TCP_NODELAY on or off; false when the connection is closed or the system refuses.
     fn setNoDelay(self, on: bool) -> bool { return self.sock.fd >= 0 && sysSetNoDelay(self.sock.fd, on) == 0 }
 
+    /// Ends receiving: reads give what is buffered and then the end of the stream, also a read that waits now, and a parked
+    /// connection is handed back as `Closed`. Sending goes on. False when the connection is closed or the system refuses.
+    fn shutdownRead(self) -> bool { return self.sock.shutdownRead() }
+
     /// Whether an idle connection can still be used, without waiting; a pool asks before the next request. A byte that has come is
     /// taken into the buffer, so the next read returns it.
     fn peerState(self) -> PeerState {
         if !self.isOpen() { return PeerState.Closed }
         if self.buffered() > 0 { return PeerState.Data }
+        if self.sock.readShut { return PeerState.Closed }
         if self.sock.reader != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
         local byte: [u8; 1] = [0; 1]
         local r := sysRead(self.sock.fd, &byte[0], 1)
@@ -234,6 +283,7 @@ export class TcpStream {
         self.ahead.reserve(self.ahead.length() + CHUNK)
         while true {
             if self.sock.fd < 0 { return ERR_CLOSED }
+            if self.sock.readShut { return 0 }
             local r := sysRead(self.sock.fd, &self.ahead.ptr[self.ahead.len], CHUNK)     // straight into the String, uncopied
             if r >= 0 {
                 self.ahead.len += r as usize
@@ -245,6 +295,31 @@ export class TcpStream {
             if w != 0 { return w }
         }
         return ERR_CLOSED
+    }
+}
+
+impl TcpStream {
+    /// Waits for the next data without a fiber: the calling fiber returns, the runtime keeps a small record, and after at most
+    /// `ms` milliseconds `f(why)` runs, exactly once, on a new fiber of the same thread. Bytes that are here already, buffered
+    /// ones included, make it run at once. `close` and `shutdownRead` hand the connection back as `Closed`, and
+    /// `FiberContext.shutdown` or `cancelAll` as `Stopped`. Until `f` runs, the connection must stay where it is (make it with
+    /// `new` and let `f` hold the pointer), must not be read, and must not be deleted. Only for the context of the connection.
+    fn park<F>(self: *TcpStream, ms: i64, f: F) {
+        self.sock.ctx.parkOn(&self.sock.parked, self.sock.fd, self as *void, lookAtTcp, ms, f)
+    }
+}
+
+/// What a parked TCP connection has to tell. When nothing, its receive buffer is given back for the time of the wait.
+fn lookAtTcp(p: *void) -> Option<Woke> {
+    local s := p as *TcpStream
+    switch s.peerState() {
+        case PeerState.Data { return Option.Some(Woke.Ready) }
+        case PeerState.Closed { return Option.Some(Woke.Closed) }
+        case PeerState.Quiet {
+            s.ahead = String()
+            s.taken = 0
+            return Option.None
+        }
     }
 }
 
@@ -502,6 +577,7 @@ impl TlsTransport for TlsLink {
                 self.readFailure = ERR_CLOSED
                 return -1
             }
+            if self.tcp.sock.readShut { return 0 }
             local r := sysRead(self.tcp.sock.fd, buf, n)
             if r >= 0 { return r as isize }
             if !sysWouldBlock(r as i64) {
@@ -644,6 +720,10 @@ export class TlsStream {
     fn write(self, data: *String) -> Result<usize, i32> { return self.write(data.asStr()) }
     fn write(self, data: String) -> Result<usize, i32> { return self.write(data.asStr()) }
 
+    /// Ends receiving, as on a `TcpStream`: after what is buffered, reads report the end of the stream. close_notify can still be
+    /// sent.
+    fn shutdownRead(self) -> bool { return self.link != nil && self.link.tcp.shutdownRead() }
+
     /// Turns TCP_NODELAY on or off, as on a `TcpStream`.
     fn setNoDelay(self, on: bool) -> bool { return self.link != nil && self.link.tcp.setNoDelay(on) }
 
@@ -654,7 +734,7 @@ export class TlsStream {
         if !self.isOpen() { return PeerState.Closed }
         if self.buffered() > 0 { return PeerState.Data }
         local l := self.link
-        if l.ended { return PeerState.Closed }
+        if l.ended || l.tcp.sock.readShut { return PeerState.Closed }
         if l.tcp.sock.reader != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
         if l.tls.plainLen > 0 { return PeerState.Data }
         local arrived := l.gather()
@@ -742,11 +822,13 @@ export class TlsStream {
         }
         if l.broken { return ERR_TLS }
         if l.ended { return l.tls.closedByPeer ? 0 : ERR_TRUNCATED }
-        if l.tls.plainLen == 0 && l.held() == 0 {
+        if l.tls.plainLen == 0 && l.held() == 0 && !l.tcp.sock.readShut {
             // Waiting here first means an interruption leaves the TLS state alone: nothing has been read from the record layer.
             local w := l.tcp.sock.await(false)
             if w != 0 { return w }
         }
+        // `shutdownRead`: what had come is given up, and the end of the stream is no truncation, since this side chose it.
+        if l.tls.plainLen == 0 && l.tcp.sock.readShut { return 0 }
         self.ahead.reserve(self.ahead.length() + CHUNK)
         l.readFailure = 0
         l.reading = l.tcp.sock.ctx.running()
@@ -758,11 +840,36 @@ export class TlsStream {
         }
         if r == 0 {
             l.ended = true
-            return l.tls.closedByPeer ? 0 : ERR_TRUNCATED
+            return l.tls.closedByPeer || l.tcp.sock.readShut ? 0 : ERR_TRUNCATED
         }
         self.ahead.len += r as usize
         self.ahead.ptr[self.ahead.len] = 0
         return r as i32
+    }
+}
+
+impl TlsStream {
+    /// `TcpStream.park` for TLS. Bytes that are decrypted or received already count as here now. A record without data, such as
+    /// a session ticket, does not hand the connection back.
+    fn park<F>(self: *TlsStream, ms: i64, f: F) {
+        if self.link == nil { panic("xl-fiber: there is no connection to park") }
+        self.link.tcp.sock.ctx.parkOn(&self.link.tcp.sock.parked, self.link.tcp.sock.fd, self as *void, lookAtTls, ms, f)
+    }
+}
+
+/// What a parked TLS connection has to tell. When nothing, its receive buffers are given back for the time of the wait.
+fn lookAtTls(p: *void) -> Option<Woke> {
+    local s := p as *TlsStream
+    switch s.peerState() {
+        case PeerState.Data { return Option.Some(Woke.Ready) }
+        case PeerState.Closed { return Option.Some(Woke.Closed) }
+        case PeerState.Quiet {
+            s.ahead = String()
+            s.taken = 0
+            s.link.inbox = String()
+            s.link.served = 0
+            return Option.None
+        }
     }
 }
 

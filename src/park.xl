@@ -1,0 +1,71 @@
+// Parking: an idle connection without a fiber. The poller and a timer watch its socket, and the runtime keeps one small record
+// until there is something to tell, then starts a fiber that tells it (nginx drops a kept connection to its event and timer in
+// the same way). `TcpStream.park` and `TlsStream.park` are the way in. The record is always in one place: registered with the
+// context, or held by the fiber that is about to look at it, so the owner hears from it exactly once.
+from "std/collections/option" import Option
+from "std/mem/mem" import currentAllocator
+from "timers" import TimerHeap
+
+/// Why a parked connection is handed back.
+export enum Woke {
+    /// Bytes have come, or were there already.
+    Ready
+    /// The peer ended the stream, the connection failed, or this side closed it.
+    Closed
+    /// The deadline passed.
+    TimedOut
+    /// The context is cancelling everything (`shutdown`, `cancelAll`).
+    Stopped
+}
+
+/// What the runtime keeps of a parked connection, besides the closure of its owner.
+export class Parked {
+    fd: i32
+    wakeAt: i64                     // key in the timer heap, ms
+    heapAt: usize
+    prev: *Parked
+    next: *Parked
+    slot: **Parked                  // the connection's pointer to this record, cleared when the owner is told
+    conn: *void
+    look: fn(*void) -> Option<Woke> // what the connection has to tell now, without waiting; None: nothing
+    start: fn(*Parked, Woke)        // starts the fiber that takes over from the registration
+    listening: bool                 // registered with the context
+    armed: bool                     // the poller still watches `fd`
+}
+
+/// The registered records of one context.
+export class Parking {
+    timers: TimerHeap<Parked>
+    head: *Parked
+
+    fn init(self) {
+        self.timers = TimerHeap<Parked>()
+        self.head = nil
+    }
+
+    /// Frees what is still registered. What the closures own is not released, as with a fiber that is left suspended.
+    fn drop(self) {
+        while self.head != nil {
+            local p := self.head
+            self.remove(p)
+            *p.slot = nil
+            currentAllocator.free(p as *void)
+        }
+    }
+
+    fn add(self, p: *Parked) {
+        p.prev = nil
+        p.next = self.head
+        if self.head != nil { self.head.prev = p }
+        self.head = p
+        self.timers.push(p)
+        p.listening = true
+    }
+
+    fn remove(self, p: *Parked) {
+        if p.prev == nil { self.head = p.next } else { p.prev.next = p.next }
+        if p.next != nil { p.next.prev = p.prev }
+        self.timers.remove(p)
+        p.listening = false
+    }
+}

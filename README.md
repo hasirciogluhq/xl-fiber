@@ -12,6 +12,7 @@ function can suspend.
 
 | Module | What it has |
 |---|---|
+| `park` | `Woke`: why a parked connection (`TcpStream.park`, `TlsStream.park`) was handed back |
 | `runtime` | `FiberContext`, a single-threaded scheduler and I/O reactor: `spawn`, `run`, `runFor`, `poll`, `stop`, `shutdown`; `sleepFor`, `yieldNow`, `read`, `write`; `timeout`, `shield`, `select`; `postRemote` from other threads |
 | `multi` | `Runtime(threads)`, a context on each of several OS threads: `spawn`, `spawnOn`, `blockOn`, `wait`, `shutdown` |
 | `group` | `TaskGroup`: tasks that are waited for and cancelled together, and never outlive the group |
@@ -75,6 +76,32 @@ started in a loop, use `move ||` and hand it pointers: `local rt := &ctx`.
   updates do not count as data.
 - **TCP_NODELAY:** on for connections from `connectTcp`, a listener, `connectTls` and `TlsListener`, so small writes
   leave at once. `setNoDelay(false)` lets the system gather them.
+
+## Idle connections without a fiber
+
+A fiber that waits for the next request keeps its stack. `park` gives the wait to the runtime instead: the fiber returns,
+a small record stays with the poller, and `f(why)` runs on a new fiber of the same thread.
+
+```xl
+fn serve(c: *TcpStream) {
+    c.park(60000, move |why: Woke| {
+        if why != Woke.Ready || !answerOneRequest(c) {
+            delete c
+            return
+        }
+        serve(c)
+    })
+}
+```
+
+- **`why`:** `Ready` (bytes are there), `Closed` (by the peer, or by `close` or `shutdownRead` on this side), `TimedOut`,
+  or `Stopped` (`shutdown` or `cancelAll` of the context). Each parked connection hears exactly one of them.
+- **Ready at once:** bytes that are buffered or decrypted already run `f` straight away, never from inside `park`. A TLS
+  record without data, such as a session ticket, does not.
+- **The connection:** `TcpStream` or `TlsStream`, made with `new`, and left alone until `f` runs: no read, no `delete`.
+- **Memory:** 10,000 idle connections on macOS arm64 took 34 KiB each with a waiting fiber and 0.3 KiB parked. With TLS
+  it was 91 KiB and 34 KiB; most of what stays is the record buffers of xl-xls. The fiber numbers are for 64 KiB stacks.
+- **`shutdownRead`:** ends receiving on a connection; reads give what is buffered, then the end of the stream.
 
 ## TLS
 

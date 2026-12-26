@@ -1,0 +1,145 @@
+// The memory of idle keep-alive connections, each kept by a waiting fiber or parked. The clients run in a second process, so
+// that what is measured is the server's alone. Every connection sends one line and gets one back before it goes idle.
+//
+//     idle fiber|park tcp|tls <connections> <directory with cert.pem and key.pem>
+//
+// Both processes need more descriptors than connections (`ulimit -n`).
+from "std" import String, Vec, println, format
+from "std/os/process" import id, Command
+from "std/os/args" import fromArgv
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
+from "../src/runtime" import FiberContext
+from "../src/park" import Woke
+from "../src/net" import TcpStream, TlsStream, listenTcp, listenTls, connectTcp, connectTls
+
+define IDLE_MS = 3600000
+
+/// The resident memory of this process in KiB, printed by ps.
+fn resident(label: str) {
+    println(format("{}:", label).asStr())
+    local c := Command(String("sh"))
+    c.arg(String("-c"))
+    c.arg(format("ps -o rss= -p {}", id()))
+    if c.start().isNone() { c.wait() }
+}
+
+fn number(digits: str) -> usize {
+    local n: usize = 0
+    for i in 0..digits.len { n = n * 10 + (digits[i] - b'0') as usize }
+    return n
+}
+
+fn answerTcp(c: *TcpStream) -> bool {
+    local line := c.readLine(100)
+    if line.isErr() || line.unwrap().isNone() { return false }
+    return c.write("ok\n").isOk()
+}
+
+fn answerTls(c: *TlsStream) -> bool {
+    local line := c.readLine(100)
+    if line.isErr() || line.unwrap().isNone() { return false }
+    return c.write("ok\n").isOk()
+}
+
+fn parkTcp(c: *TcpStream) {
+    c.park(IDLE_MS, move |why: Woke| {
+        if answerTcp(c) { parkTcp(c) } else { delete c }
+    })
+}
+
+fn parkTls(c: *TlsStream) {
+    c.park(IDLE_MS, move |why: Woke| {
+        if answerTls(c) { parkTls(c) } else { delete c }
+    })
+}
+
+fn server(mode: str, kind: str, n: usize, dir: str, self_: str) {
+    local ctx := FiberContext()
+    ctx.stackSize = 65536                                              // what a server with many connections picks
+    local plain := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local secure := listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir)).unwrap()
+    local tls := kind == "tls"
+    local parks := mode == "park"
+    local client := Command(String(self_))
+    client.arg(String("client"))
+    client.arg(String(kind))
+    client.arg(format("{}", n))
+    client.arg(String(dir))
+    client.arg(format("{}", tls ? secure.port() : plain.port()))
+    local idle: usize = 0
+    ctx.spawn(|| {
+        resident("before, KiB")
+        client.start()
+        for i in 0..n {
+            local tcp := new TcpStream(&ctx, -1)
+            *tcp = (tls ? secure.acceptTcp() : plain.accept()).unwrap()
+            local (listener, count, context) = (&secure, &idle, &ctx)
+            if tls {
+                ctx.spawn(move || {
+                    local shaken := listener.handshake(tcp)
+                    delete tcp
+                    local c := new TlsStream(nil)
+                    *c = shaken.unwrap()
+                    answerTls(c)
+                    *count += 1
+                    if parks { parkTls(c) } else {
+                        while answerTls(c) { }
+                        delete c
+                    }
+                })
+            } else {
+                ctx.spawn(move || {
+                    answerTcp(tcp)
+                    *count += 1
+                    if parks { parkTcp(tcp) } else {
+                        while answerTcp(tcp) { }
+                        delete tcp
+                    }
+                })
+            }
+        }
+        while idle < n { ctx.sleepFor(100) }
+        ctx.sleepFor(1000)
+        resident("with every connection idle, KiB")
+        println(format("fibers allocated: {}", ctx.fiberCount()).asStr())
+        client.kill()
+        ctx.cancelAll()
+    })
+    ctx.run()
+}
+
+fn clients(kind: str, n: usize, dir: str, port: u16) {
+    local ctx := FiberContext()
+    trustSetBundle(format("{}/cert.pem", dir).cstr())
+    ctx.spawn(|| {
+        for i in 0..n {
+            local got := String()
+            if kind == "tls" {
+                local c := new TlsStream(nil)                          // kept until the process ends
+                *c = connectTls(&ctx, String("localhost"), port).unwrap()
+                c.write("hi\n")
+                c.readExact(&got, 3)
+            } else {
+                local c := new TcpStream(&ctx, -1)
+                *c = connectTcp(&ctx, String("127.0.0.1"), port).unwrap()
+                c.write("hi\n")
+                c.readExact(&got, 3)
+            }
+        }
+        ctx.sleepFor(IDLE_MS)
+    })
+    ctx.run()
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args := fromArgv(argc, argv)
+    if args.length() == 5 {
+        server(args.get(1).asStr(), args.get(2).asStr(), number(args.get(3).asStr()), args.get(4).asStr(), args.get(0).asStr())
+    } else if args.length() == 6 {
+        clients(args.get(2).asStr(), number(args.get(3).asStr()), args.get(4).asStr(), number(args.get(5).asStr()) as u16)
+    } else {
+        println("usage: idle fiber|park tcp|tls <connections> <certificate directory>")
+        return 2
+    }
+    return 0
+}

@@ -12,6 +12,8 @@ from "context" import Context, stackPlace
 from "stack" import DEFAULT_STACK_SIZE
 from "fiber" import Fiber, FiberQueue, WaitList, Waiter, Wake, Source, NEVER, wakeError
 from "timers" import TimerHeap
+from "park" import Parked, Parking, Woke
+from "std/collections/option" import Option
 from "group" import GroupState
 
 // Resumptions between two looks at the poller while fibers are ready all the time, so a busy context still sees its I/O.
@@ -77,6 +79,47 @@ fn fiberMain<F>(p: *void) {
     fb.owner.finish()
 }
 
+/// A parked connection and the closure of its owner, in one allocation.
+class ParkedWith<F> {
+    record: Parked
+    owner: *FiberContext
+    f: F
+
+    fn init(self, owner: *FiberContext, f: F) {
+        self.owner = owner
+        __builtin_write(&self.f, f)
+    }
+}
+
+/// Starts the fiber that takes a record over from its registration.
+fn startParked<F>(p: *Parked, why: Woke) {
+    local r := p as *void as *ParkedWith<F>
+    local task := r.owner.spawn(move || { tellParked<F>(r, why) })
+    task.fiber.always = true                    // also while the context cancels everything: the owner has to hear of it
+}
+
+/// Looks at what woke the connection, and tells the owner, or registers the record again when there is nothing to tell (a
+/// session ticket came).
+fn tellParked<F>(r: *ParkedWith<F>, woke: Woke) {
+    local ctx := r.owner
+    local why := woke
+    if ctx.closing {
+        why = Woke.Stopped
+    } else if why == Woke.Ready {
+        local look := r.record.look
+        local seen := look(r.record.conn)
+        if seen.isNone() {
+            ctx.listen(&r.record)
+            return
+        }
+        why = seen.unwrap()
+    }
+    *r.record.slot = nil
+    local f: F = __builtin_read(&r.f)
+    currentAllocator.free(r as *void)
+    f(why)
+}
+
 /// A closure on its way to another thread's context.
 class RemoteSpawn<F> {
     job: Job
@@ -103,7 +146,8 @@ export class FiberContext {
     sched: Context            // the run loop's own context
     ready: FiberQueue
     pool: FiberQueue          // finished fibers, stacks ready for reuse
-    timers: TimerHeap
+    timers: TimerHeap<Fiber>
+    parking: Parking          // connections that wait without a fiber
     fibers: Vec<*Fiber>       // every fiber this context owns
     current: *Fiber
     stackSize: usize          // for fibers created from now on
@@ -123,7 +167,8 @@ export class FiberContext {
 
     fn init(self) {
         self.sched = Context()
-        self.timers = TimerHeap()
+        self.timers = TimerHeap<Fiber>()
+        self.parking = Parking()
         self.fibers = Vec<*Fiber>()
         self.events = Vec<usize>()
         self.stackSize = DEFAULT_STACK_SIZE
@@ -178,10 +223,12 @@ export class FiberContext {
         self.closing = false
     }
 
-    /// Cancels every task there is, and those that are started until `run` has returned.
+    /// Cancels every task there is, and those that are started until `run` has returned. Parked connections are handed back with
+    /// `Woke.Stopped`, and so is one that is parked afterwards.
     fn cancelAll(self) {
         self.closing = true
         for fb in self.fibers { if !(*fb).done { self.interrupt(*fb) } }
+        while self.parking.head != nil { self.unpark(self.parking.head, Woke.Stopped) }
     }
 
     /// Fibers spawned and not finished yet (asio's outstanding work).
@@ -438,6 +485,12 @@ export class FiberContext {
         self.events.clear()
         self.poller.wait(&self.events, timeout)
         for token in self.events {
+            if *token & PARKED != 0 {
+                local p := (*token & ~(PARKED as usize)) as *Parked
+                p.armed = false
+                self.unpark(p, Woke.Ready)
+                continue
+            }
             local fb := *token as *Fiber
             fb.ioFd = -1                            // reported, so no longer watched
             self.ioWaiting--
@@ -463,9 +516,33 @@ export class FiberContext {
         }
     }
 
+    // ---- parked connections (park.xl) -----------------------------------------------------------------------------------
+
+    /// Registers `p`: its descriptor with the poller, its deadline with the parked timers.
+    fn listen(self, p: *Parked) {
+        self.parking.add(p)
+        self.ioWaiting++
+        p.armed = self.poller.watch(p.fd, false, p as usize | PARKED)
+        if !p.armed { self.unpark(p, Woke.Closed) }
+    }
+
+    /// Takes `p` out of the registration and starts its fiber; nothing happens when a fiber holds it already.
+    fn unpark(self, p: *Parked, why: Woke) {
+        if !p.listening { return }
+        if p.armed { self.poller.unwatch(p.fd, false) }
+        p.armed = false
+        self.ioWaiting--
+        self.parking.remove(p)
+        local start := p.start
+        start(p, why)
+    }
+
     fn fireTimers(self) {
-        if self.timers.isEmpty() { return }
+        if self.timers.isEmpty() && self.parking.timers.isEmpty() { return }
         local now := nowMs()
+        while !self.parking.timers.isEmpty() && self.parking.timers.first().wakeAt <= now {
+            self.unpark(self.parking.timers.first(), Woke.TimedOut)
+        }
         while !self.timers.isEmpty() && self.timers.first().wakeAt <= now {
             local fb := self.timers.first()
             if !fb.ownTime { fb.expired = true }
@@ -508,6 +585,9 @@ export class FiberContext {
             local now := nowMs()
             if polled && deadline >= 0 && now >= deadline { return false }
             local until: i64 = self.timers.isEmpty() ? NEVER : self.timers.first().wakeAt
+            if !self.parking.timers.isEmpty() && self.parking.timers.first().wakeAt < until {
+                until = self.parking.timers.first().wakeAt
+            }
             if deadline >= 0 && deadline < until { until = deadline }
             self.collectIo(until == NEVER ? -1 : until <= now ? 0 : until - now > MAX_WAIT ? MAX_WAIT : (until - now) as i32)
             polled = true
@@ -516,6 +596,7 @@ export class FiberContext {
     }
 }
 
+define PARKED = 1                   // set in the poller token of a parked connection; fibers and records are aligned
 define MAX_SOURCES = 16             // of one select
 define MAX_WAIT = 1000000000        // ms given to one poller wait, which counts in i32
 
@@ -538,6 +619,31 @@ impl FiberContext {
         self.live++
         self.ready.push(fb)
         return Task { owner: self, fiber: fb, gen: fb.gen }
+    }
+
+    /// What `park` of a stream does: watches `fd` for `ms` milliseconds without a fiber, then runs `f(why)` on a new one. `slot`
+    /// is the stream's pointer to the record, `look` what it can tell without waiting.
+    fn parkOn<F>(self: *FiberContext, slot: **Parked, fd: i32, conn: *void, look: fn(*void) -> Option<Woke>, ms: i64, f: F) {
+        if *slot != nil { panic("xl-fiber: the connection is parked already") }
+        local r := new ParkedWith<F>(self, f)
+        local now := nowMs()
+        r.record.fd = fd
+        r.record.wakeAt = ms < NEVER - now ? now + ms : NEVER
+        r.record.heapAt = 0
+        r.record.listening = false
+        r.record.armed = false
+        r.record.slot = slot
+        r.record.conn = conn
+        r.record.look = look
+        local start: fn(*Parked, Woke) = startParked<F>
+        r.record.start = start
+        *slot = &r.record
+        if self.closing {
+            start(&r.record, Woke.Stopped)
+            return
+        }
+        local seen := look(conn)
+        if seen.isSome() { start(&r.record, seen.unwrap()) } else { self.listen(&r.record) }
     }
 
     /// Queues `f()` to run later on this context (asio post).

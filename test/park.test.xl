@@ -1,0 +1,317 @@
+// Parked connections and `shutdownRead`, on the loopback interface.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Option
+from "../src/runtime" import FiberContext, nowMs
+from "../src/park" import Woke
+from "../src/net" import TcpStream, TcpListener, PeerState, listenTcp, connectTcp
+from "../src/multi" import Runtime
+from "../src/fiber" import ERR_CLOSED
+
+fn number(why: Woke) -> i32 {
+    switch why {
+        case Woke.Ready { return 1 }
+        case Woke.Closed { return 2 }
+        case Woke.TimedOut { return 3 }
+        case Woke.Stopped { return 4 }
+    }
+}
+
+/// One server side connection and what it was told.
+class Kept {
+    conn: TcpStream
+    told: i32               // how often
+    why: i32                // the last reason
+
+    fn init(self, conn: TcpStream) {
+        self.conn = conn
+        self.told = 0
+        self.why = 0
+    }
+
+    fn hear(self, why: Woke) {
+        self.told += 1
+        self.why = number(why)
+    }
+}
+
+fn keep(k: *Kept, ms: i64) { k.conn.park(ms, move |why: Woke| { k.hear(why) }) }
+
+/// A connected pair: the client, and the accepted side on the heap.
+fn accepted(ctx: *FiberContext, l: *TcpListener, client: *TcpStream) -> *Kept {
+    *client = connectTcp(ctx, String("127.0.0.1"), l.port()).unwrap()
+    return new Kept(l.accept().unwrap())
+}
+
+fn expectTold(t: *T, k: *Kept, why: i32) {
+    expectEq(t, k.told as i64, 1)
+    expectEq(t, k.why as i64, why as i64)
+}
+
+/// Data, the end of the stream, the deadline, an own close and `shutdownRead` each arrive once, and the fiber that parked is
+/// gone meanwhile.
+fn eachReason(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local (c1, c2, c3, c4, c5) = (new TcpStream(&ctx, -1), new TcpStream(&ctx, -1), new TcpStream(&ctx, -1),
+                                      new TcpStream(&ctx, -1), new TcpStream(&ctx, -1))
+        local data := accepted(&ctx, &l, c1)
+        local ends := accepted(&ctx, &l, c2)
+        local late := accepted(&ctx, &l, c3)
+        local shut := accepted(&ctx, &l, c4)
+        local half := accepted(&ctx, &l, c5)
+        keep(data, 1000)
+        keep(ends, 1000)
+        keep(late, 30)
+        keep(shut, 1000)
+        keep(half, 1000)
+        expectEq(t, ctx.pending() as i64, 1)                          // parking took no fiber
+        c1.write("x")
+        c2.close()
+        shut.conn.close()
+        expectTrue(t, half.conn.shutdownRead())
+        ctx.sleepFor(10)
+        expectTold(t, data, 1)
+        expectTold(t, ends, 2)
+        expectTold(t, shut, 2)
+        expectTold(t, half, 2)
+        expectEq(t, late.told as i64, 0)
+        ctx.sleepFor(60)
+        expectTold(t, late, 3)
+        local got := String()
+        expectEq(t, data.conn.read(&got, 10).unwrap() as i64, 1)       // the byte is still there
+        expectEq(t, half.conn.read(&got, 10).unwrap() as i64, 0)
+        expectEq(t, half.conn.write("still sends").unwrap() as i64, 11)
+        delete data
+        delete ends
+        delete late
+        delete shut
+        delete half
+        delete c1
+        delete c2
+        delete c3
+        delete c4
+        delete c5
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// What is here already runs the closure at once, though nothing will come to the socket: a second line that was received with
+/// the first one. So does a closed connection.
+fn readyNow(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local client := new TcpStream(&ctx, -1)
+        local k := accepted(&ctx, &l, client)
+        client.write("one\ntwo\n")
+        expectEqStr(t, k.conn.readLine(10).unwrap().unwrap().asStr(), "one")
+        keep(k, 1000)
+        expectEq(t, k.told as i64, 0)                                  // never from inside `park`
+        ctx.sleepFor(5)
+        expectTold(t, k, 1)
+        expectEqStr(t, k.conn.readLine(10).unwrap().unwrap().asStr(), "two")
+        k.told = 0
+        k.conn.close()
+        keep(k, 1000)
+        ctx.sleepFor(5)
+        expectTold(t, k, 2)
+        delete k
+        delete client
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// `shutdown` hands every parked connection back, also one that is parked while it runs, and `run` waits for parked ones.
+fn stopping(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local (client, other) = (new TcpStream(&ctx, -1), new TcpStream(&ctx, -1))
+    local first: *Kept = nil
+    local second: *Kept = nil
+    ctx.spawn(|| {
+        first = accepted(&ctx, &l, client)
+        second = accepted(&ctx, &l, other)
+        keep(first, 60000)
+        ctx.sleepFor(60000)                                            // cancelled by `shutdown`
+        keep(second, 60000)
+    })
+    ctx.runFor(30)
+    expectEq(t, first.told as i64, 0)
+    local start := nowMs()
+    ctx.shutdown()
+    expectTrue(t, nowMs() - start < 1000)
+    expectTold(t, first, 4)
+    expectTold(t, second, 4)
+    delete first
+    delete second
+    delete client
+    delete other
+}
+
+/// `run` does not return while a connection is parked, and returns once it was handed back.
+fn runWaits(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local client := new TcpStream(&ctx, -1)
+    local k: *Kept = nil
+    ctx.spawn(|| {
+        k = accepted(&ctx, &l, client)
+        keep(k, 40)
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, nowMs() - start >= 35)
+    expectTold(t, k, 3)
+    delete k
+    delete client
+}
+
+/// The keep-alive loop of a server: park, answer the line, park again.
+fn serve(c: *TcpStream, answered: *i64) {
+    c.park(1000, move |why: Woke| {
+        if number(why) != 1 {
+            delete c
+            return
+        }
+        local line := c.readLine(100)
+        if line.isErr() {
+            delete c
+            return
+        }
+        local text := line.unwrap()
+        if text.isNone() {
+            delete c
+            return
+        }
+        c.write("ok\n")
+        *answered += 1
+        serve(c, answered)
+    })
+}
+
+fn keepAlive(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local answered: i64 = 0
+    ctx.spawn(|| {
+        for i in 0..20 {
+            local conn := new TcpStream(&ctx, -1)
+            *conn = l.accept().unwrap()
+            serve(conn, &answered)
+        }
+    })
+    local (rt, port) = (&ctx, l.port())
+    for i in 0..20 {
+        ctx.spawn(move || {
+            local c := connectTcp(rt, String("127.0.0.1"), port).unwrap()
+            for k in 0..5 {
+                c.write("a\nb\n")                                      // two at once: the second is found buffered
+                expectEqStr(t, c.readLine(10).unwrap().unwrap().asStr(), "ok")
+                expectEqStr(t, c.readLine(10).unwrap().unwrap().asStr(), "ok")
+            }
+        })
+    }
+    ctx.run()
+    expectEq(t, answered, 200)
+    expectEq(t, ctx.pending() as i64, 0)
+    expectEq(t, ctx.fiberCount() < 200 ? 1 : 0, 1)
+}
+
+/// `shutdownRead` ends a read that waits, and leaves what was buffered.
+fn shutdownWakesReader(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local client := new TcpStream(&ctx, -1)
+        local k := accepted(&ctx, &l, client)
+        client.write("kept\nrest")
+        local got := String()
+        expectEqStr(t, k.conn.readLine(10).unwrap().unwrap().asStr(), "kept")
+        local reader := ctx.spawn(|| {
+            expectEq(t, k.conn.readAll(&got).unwrap() as i64, 4)
+        })
+        ctx.sleepFor(10)
+        expectTrue(t, k.conn.shutdownRead())
+        reader.join()
+        expectEqStr(t, got.asStr(), "rest")
+        expectEq(t, k.conn.read(&got, 10).unwrap() as i64, 0)
+        k.conn.close()
+        expectFalse(t, k.conn.shutdownRead())
+        delete k
+        delete client
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+define PER_THREAD = 120
+define THREADS = 3
+
+/// One connection of the race: what happens to it, about when its deadline passes.
+fn race(ctx: *FiberContext, k: *Kept, client: *TcpStream, i: i32) {
+    local at := (i % 7) as i64 + 2                                     // ms: before, at and after the deadline of 5 ms
+    local kind := i % 4
+    ctx.spawn(move || {
+        ctx.sleepFor(at)
+        if kind == 0 { client.write("x") }
+        if kind == 1 { client.close() }
+        if kind == 2 { k.conn.close() }
+        if kind == 3 {
+            client.write("x")
+            client.close()
+        }
+    })
+}
+
+/// Data, deadline, both ways of closing and stop race, on several threads at once: every connection is told exactly once.
+fn races(t: *T) {
+    local bad: [i64; THREADS] = [0; THREADS]
+    local rt := Runtime(THREADS)
+    for n in 0 as usize..THREADS {
+        local wrong := &bad[n]
+        local stops := n == 2                                          // this thread stops in the middle
+        rt.spawnOn(n, move |ctx: *FiberContext| {
+            local l := listenTcp(ctx, String("127.0.0.1"), 0).unwrap()
+            local kept: [*Kept; PER_THREAD] = [nil; PER_THREAD]
+            local clients: [*TcpStream; PER_THREAD] = [nil; PER_THREAD]
+            for i in 0 as usize..PER_THREAD {
+                clients[i] = new TcpStream(ctx, -1)
+                kept[i] = accepted(ctx, &l, clients[i])
+            }
+            for i in 0 as usize..PER_THREAD {
+                keep(kept[i], 5)
+                race(ctx, kept[i], clients[i], i as i32)
+            }
+            if stops {
+                ctx.sleepFor(5)
+                ctx.cancelAll()
+                ctx.shield(|| { ctx.sleepFor(40) })
+            } else {
+                ctx.sleepFor(60)
+            }
+            for i in 0 as usize..PER_THREAD {
+                if kept[i].told != 1 { *wrong += 1 }
+                delete kept[i]
+                delete clients[i]
+            }
+        })
+    }
+    rt.wait()
+    for n in 0 as usize..THREADS { expectEq(t, bad[n], 0) }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "each reason arrives once", eachReason)
+    test(&s, "what is here already runs at once", readyNow)
+    test(&s, "shutdown hands parked connections back", stopping)
+    test(&s, "run waits for parked connections", runWaits)
+    test(&s, "park again after each request", keepAlive)
+    test(&s, "shutdownRead ends a waiting read", shutdownWakesReader)
+    test(&s, "races of data, deadline, close and stop", races)
+    return suiteRun(&s)
+}
