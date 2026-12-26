@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.5.0...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* str writes, peerState for idle connections, TCP_NODELAY on all TCP ([08a31d7](https://github.com/hasirciogluhq/xl-fiber/commit/08a31d74b21901935bd3407c35d43500f14c97b5))
+
 ## [0.5.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.4.0...v0.5.0) (2026-12-26)
 
 
