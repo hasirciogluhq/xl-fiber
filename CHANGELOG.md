@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.4.0...v0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* HttpServer, fiberContext and src/http.xl are removed. Trusted roots are those of xl-xls, so std's trustSetBundle no longer affects TlsStream. A TLS stream that ends without close_notify gives ERR_TRUNCATED. TlsListener takes TlsCredentials of xl-xls.
+
+### Features
+
+* take TLS from xl-xls and remove the HTTP server ([91838d5](https://github.com/hasirciogluhq/xl-fiber/commit/91838d53040aeb64af0d1e2fa60913fa4d853974))
+
 ## [0.4.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.3.0...v0.4.0) (2026-12-26)
 
 
