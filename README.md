@@ -27,10 +27,12 @@ function can suspend.
 
 **Cancellation.** `Task.cancel()` ends the wait a task is in and every later one, so the task can clean up and return.
 `ctx.timeout(ms, f)` does the same to the waits inside `f`, and timeouts nest. An interrupted wait says so in its result:
-`false`, `None` or an error code. `ctx.shield(f)` puts both off for cleanup that has to wait.
+`false`, `None` or an error code. `ctx.shield(f)` puts both off for cleanup that has to wait; a `timeout` started inside
+the shield works as usual, to bound that cleanup.
 
-The time of a `timeout` counts from the first wait inside `f` (a nested `timeout` starts the outer one at once), so work that
-does not wait costs no reading of the clock and is not measured. After a read that got less than asked for, a `TcpStream`
+The time of a `timeout` counts from the first wait inside `f` (a nested `timeout` or a `shield` starts the outer one at
+once), so an `f` that does not wait costs no reading of the clock, and what `f` computes before that wait comes on top of
+`ms`. From then on all its waits share one deadline. After a read that got less than asked for, a `TcpStream`
 waits for readiness before it reads again.
 
 ## Install
@@ -114,6 +116,11 @@ certificate chain and the host name against the trusted roots of xl-xls: those o
 put others in their place.
 
 - **ALPN:** pass the protocols as the last argument of `connectTls` or `listenTls`; `stream.protocol()` is the one chosen.
+- **Per connection:** `connectTls(&ctx, host, port, &config)` takes a `TlsClientConfig` of xl-xls: `roots` to trust in place
+  of the process ones, `credentials` to show a server that asks for a certificate, `protocols` and versions. Add xl-xls to
+  your dependencies to build one.
+- **Over an open connection:** `tcp.handshake(host)`, or `tcp.handshake(host, &config)`, starts TLS as a client after a
+  CONNECT proxy or a STARTTLS exchange. It takes over the connection, and refuses it when bytes were received and not read.
 - **End of the stream:** a peer ends it with close_notify. A connection that closes without it gives `ERR_TRUNCATED`,
   because the data may have been cut off.
 - **Servers:** call `listener.acceptTcp()` in the accept loop and `listener.handshake(&conn)` on a fiber of the

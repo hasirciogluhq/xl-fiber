@@ -3,6 +3,8 @@ from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectT
 from "std" import String, Vec, Result, format
 from "std/os/process" import id, Command
 from "std/sys" import sysWrite
+from "std/io/fs" import fsReadAllString
+from "github.com/hasirciogluhq/xl-xls" import TlsClientConfig, RootStore
 from "github.com/hasirciogluhq/xl-xls" import trustSetBundle, TlsConn, TlsTransport, TlsServerConfig, TlsCredentials, TLS_OK
 from "github.com/hasirciogluhq/xl-xls/record" import sendRecord
 from "github.com/hasirciogluhq/xl-xls" import tlsServerOverWith, tlsWrite, tlsClose, tlsLoadCredentials, tlsFreeCredentials
@@ -985,6 +987,126 @@ fn parkedOverTls(t: *T) {
     tlsFreeCredentials(&creds)
 }
 
+/// Answers a CONNECT request as a proxy does, then `after`, and runs the server side of TLS on the same connection, as the far
+/// end behind the proxy would.
+fn proxied(ctx: *FiberContext, l: *TlsListener, after: str, served: *i64) {
+    local tcp := l.acceptTcp().unwrap()
+    while tcp.readLine(1000).unwrap().unwrap().length() > 0 { }
+    local answer := String("HTTP/1.1 200 Connection established\r\n\r\n")
+    answer.append(after)
+    tcp.write(&answer)
+    local got := l.handshake(&tcp)
+    if got.isErr() { return }
+    local s := got.unwrap()
+    local line := s.readLine(100).unwrap().unwrap()
+    s.write(format("{}!\n", &line))
+    *served = *served + 1
+}
+
+/// A connection that went through the CONNECT exchange, ready for the handshake.
+fn tunnel(ctx: *FiberContext, port: u16) -> TcpStream {
+    local tcp := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    tcp.write("CONNECT localhost:443 HTTP/1.1\r\n\r\n")
+    while tcp.readLine(1000).unwrap().unwrap().length() > 0 { }
+    return tcp
+}
+
+/// TLS starts as a client over an open connection: the name is verified, and bytes the other side sent ahead are refused.
+fn handshakeOverTcp(t: *T) {
+    local dir := trusted(t, "tunnel")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local served: i64 = 0
+    ctx.spawn(|| {
+        proxied(&ctx, &l, "", &served)
+        proxied(&ctx, &l, "", &served)                 // wrong name
+        proxied(&ctx, &l, "injected", &served)
+        proxied(&ctx, &l, "", &served)                 // a name with a NUL
+    })
+    ctx.spawn(|| {
+        local a := tunnel(&ctx, l.port())
+        local s := a.handshake(String("localhost")).unwrap()
+        expectFalse(t, a.isOpen())
+        s.write("over\n")
+        expectEqStr(t, s.readLine(100).unwrap().unwrap().asStr(), "over!")
+
+        local b := tunnel(&ctx, l.port())
+        expectEq(t, b.handshake(String("other.test")).unwrapErr() as i64, ERR_CERT as i64)
+        expectFalse(t, b.isOpen())
+
+        local c := tunnel(&ctx, l.port())
+        ctx.sleepFor(20)
+        expectTrue(t, c.buffered() > 0)
+        expectEq(t, c.handshake(String("localhost")).unwrapErr() as i64, ERR_TLS as i64)
+        expectFalse(t, c.isOpen())
+
+        local d := tunnel(&ctx, l.port())
+        expectEq(t, d.handshake(String("localhost\x00.other.test")).unwrapErr() as i64, ERR_TLS as i64)
+    })
+    ctx.run()
+    expectEq(t, served, 1)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Roots and a client certificate given for one connection; the roots of the process do not count then.
+fn configuredConnection(t: *T) {
+    local dir := certificate(t, "own-roots", "localhost")           // not trusted by the process
+    local user := certificate(t, "client", "client.test")
+    local serverCreds := TlsCredentials { }
+    local clientCreds := TlsCredentials { }
+    expectEq(t, tlsLoadCredentials(&serverCreds, format("{}/cert.pem", &dir).cstr(), format("{}/key.pem", &dir).cstr()) as i64,
+             TLS_OK as i64)
+    expectEq(t, tlsLoadCredentials(&clientCreds, format("{}/cert.pem", &user).cstr(), format("{}/key.pem", &user).cstr()) as i64,
+             TLS_OK as i64)
+    local roots := RootStore()
+    local serverPem := fsReadAllString(format("{}/cert.pem", &dir).cstr())
+    expectEq(t, roots.addPem(serverPem.asStr()) as i64, 1)
+    local clientRoots := RootStore()
+    local clientPem := fsReadAllString(format("{}/cert.pem", &user).cstr())
+    expectEq(t, clientRoots.addPem(clientPem.asStr()) as i64, 1)
+
+    local ctx := FiberContext()
+    local plain := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        for round in 0..2 {
+            local wire := new Wire(plain.accept().unwrap())
+            local over: TlsTransport = wire
+            local config := TlsServerConfig(&serverCreds)
+            config.clientRoots = &clientRoots
+            local conn := TlsConn { }
+            local r := tlsServerOverWith(&conn, over, &config)
+            if round == 0 {
+                expectEq(t, r as i64, TLS_OK as i64)
+                say(&conn, "welcome\n")
+                tlsClose(&conn)
+            } else {
+                expectTrue(t, r != TLS_OK)              // no client certificate
+            }
+            delete wire
+        }
+    })
+    ctx.spawn(|| {
+        local config := TlsClientConfig()
+        config.roots = &roots
+        config.credentials = &clientCreds
+        local s := connectTls(&ctx, String("localhost"), plain.port(), &config).unwrap()
+        expectEqStr(t, s.readLine(100).unwrap().unwrap().asStr(), "welcome")
+
+        config.credentials = nil
+        // TLS 1.3 lets the client finish before the server looks at the certificate: the refusal may come with the first read.
+        local refused := connectTls(&ctx, String("localhost"), plain.port(), &config)
+        if refused.isOk() {
+            local c := refused.unwrap()
+            local got := String()
+            expectTrue(t, c.read(&got, 10).isErr())
+        }
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+    tlsFreeCredentials(&serverCreds)
+    tlsFreeCredentials(&clientCreds)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -1011,5 +1133,7 @@ fn parkedOverTls(t: *T) {
     test(&s, "peerState of an ended stream", peerStateOfAnEndedStream)
     test(&s, "write of a str slice", writingSlicesOverTls)
     test(&s, "a parked connection", parkedOverTls)
+    test(&s, "a client handshake over an open connection", handshakeOverTcp)
+    test(&s, "roots and a client certificate for one connection", configuredConnection)
     return suiteRun(&s)
 }

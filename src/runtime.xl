@@ -411,7 +411,7 @@ export class FiberContext {
     /// Puts the fiber that has just suspended on the timers, when its wait or a `timeout` around it has a deadline.
     fn settle(self, fb: *Fiber) {
         if fb.pending != NEVER { self.begin(fb, self.clock()) }
-        local limit: i64 = fb.shields > 0 ? NEVER : fb.deadline
+        local limit := fb.deadline
         local until := fb.after == NEVER ? fb.until : later(self.clock(), fb.after)
         fb.ownTime = until <= limit
         fb.wakeAt = fb.ownTime ? until : limit
@@ -721,8 +721,10 @@ impl FiberContext {
     }
 
     /// Runs `f()` on the running fiber with `ms` milliseconds for its waits, counted from the first one: an `f` that does not
-    /// wait costs no reading of the clock. When the time is over, the wait `f` is in and all later ones return early, as with a
-    /// cancellation, until `f` returns. False when that happened. Timeouts nest; the nearest one counts.
+    /// wait costs no reading of the clock. This is not the time of the call: what `f` computes before its first wait comes on
+    /// top of `ms`. From that wait on there is one deadline, which all the waits of `f` share, with what runs between them.
+    /// When it has passed, the wait `f` is in and all later ones return early, as with a cancellation, until `f` returns.
+    /// False when that happened. Timeouts nest; the nearest one counts.
     fn timeout<F>(self: *FiberContext, ms: i64, f: F) -> bool {
         local fb := self.running()
         // Nested, the outer time starts here at the latest, so that the two can be told apart.
@@ -739,11 +741,16 @@ impl FiberContext {
         return !hit
     }
 
-    /// Runs `f()` on the running fiber with cancellation and timeouts put off until it returns: for cleanup that has to wait.
+    /// Runs `f()` on the running fiber with cancellation and the timeouts around it put off until it returns: for cleanup that
+    /// has to wait. A `timeout` inside `f` works as usual, so the cleanup can be given a limit of its own.
     fn shield<F>(self: *FiberContext, f: F) {
         local fb := self.running()
+        if fb.pending != NEVER { self.begin(fb, nowMs()) }         // the time around the shield runs on
+        local outer := fb.deadline
+        fb.deadline = NEVER
         fb.shields++
         f()
         fb.shields--
+        fb.deadline = outer
     }
 }

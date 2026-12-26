@@ -225,6 +225,59 @@ fn nestedTimeouts(t: *T) {
     ctx.run()
 }
 
+/// One `timeout` over several waits is one deadline, computing between them included.
+fn oneDeadlineForAllWaits(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        local start := nowMs()
+        local done: i64 = 0
+        expectFalse(t, ctx.timeout(100, || {
+            expectTrue(t, ctx.sleepFor(30))
+            done++
+            busy(30)
+            ctx.yieldNow()
+            expectTrue(t, ctx.sleepFor(10))
+            done++
+            expectFalse(t, ctx.sleepFor(80))           // each alone would fit, together they do not
+            expectFalse(t, ctx.sleepFor(1))
+        }))
+        expectEq(t, done, 2)
+        expectTrue(t, nowMs() - start >= 100 && nowMs() - start < 1000)
+    })
+    ctx.run()
+}
+
+/// A shield puts off the timeouts around it, not the ones inside.
+fn timeoutInsideShield(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        local start := nowMs()
+        expectFalse(t, ctx.timeout(30, || {
+            ctx.shield(|| {
+                expectFalse(t, ctx.timeout(60, || { expectFalse(t, ctx.sleepFor(2000)) }))   // its own limit
+                expectTrue(t, ctx.sleepFor(5))                                              // the outer one is put off
+            })
+            expectFalse(t, ctx.sleepFor(2000))                                              // and is over here
+        }))
+        expectTrue(t, nowMs() - start >= 65 && nowMs() - start < 1000)
+        expectTrue(t, ctx.sleepFor(1))
+    })
+    local cancelled := ctx.spawn(|| {
+        ctx.sleepFor(2000)
+        ctx.shield(|| {
+            expectTrue(t, ctx.sleepFor(5))
+            expectFalse(t, ctx.timeout(10, || { expectFalse(t, ctx.sleepFor(2000)) }))
+        })
+        expectFalse(t, ctx.sleepFor(1))
+    })
+    ctx.spawn(|| {
+        ctx.sleepFor(5)
+        cancelled.cancel()
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
 @entry fn main() -> i32 {
     local s: Suite
     suiteInit(&s)
@@ -239,5 +292,7 @@ fn nestedTimeouts(t: *T) {
     test(&s, "2000 live fibers", thousandsOfLiveFibers)
     test(&s, "no deadline fires early after a long run", noDeadlineIsEarly)
     test(&s, "nested timeouts", nestedTimeouts)
+    test(&s, "one deadline for all waits", oneDeadlineForAllWaits)
+    test(&s, "a timeout inside a shield", timeoutInsideShield)
     return suiteRun(&s)
 }

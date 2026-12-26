@@ -321,6 +321,54 @@ impl TcpStream {
     fn park<F>(self: *TcpStream, ms: i64, f: F) {
         self.sock.ctx.parkOn(&self.sock.parked, self.sock.fd, self as *void, lookAtTcp, ms, f)
     }
+
+    /// Runs the client side of a TLS handshake on this connection, for a protocol that switches to TLS on a connection it
+    /// already uses: a CONNECT proxy, STARTTLS, PostgreSQL's SSLRequest. The certificate is verified for `host`, the name of the
+    /// far end (not of a proxy), as `connectTls` does. It takes over the connection: this stream is closed afterwards, whatever
+    /// the result. Bytes that were received and not read give `ERR_TLS`.
+    fn handshake(self: *TcpStream, host: String) -> Result<TlsStream, i32> {
+        local config := TlsClientConfig()
+        return self.handshake(host, &config)
+    }
+
+    /// `handshake` with the protocols (ALPN), trust roots and client certificate of `config`; see `connectTls`.
+    fn handshake(self: *TcpStream, host: String, config: *TlsClientConfig) -> Result<TlsStream, i32> {
+        local link := takeOver(self)
+        return link == nil ? Result.Err(ERR_TLS) : clientShake(link, host, config)
+    }
+}
+
+/// The connection of `tcp` under a TLS layer of its own, for a handshake; `tcp` is closed afterwards. Nil, with the connection
+/// closed, when bytes came that were not read: bytes that came as plain text must not pass for bytes of the TLS stream (the
+/// STARTTLS injection).
+fn takeOver(tcp: *TcpStream) -> *TlsLink {
+    if tcp.sock.parked != nil { panic("xl-fiber: the connection is parked") }
+    if tcp.buffered() > 0 {
+        tcp.close()
+        return nil
+    }
+    local taken := TcpStream(tcp.sock.ctx, tcp.sock.fd)
+    taken.sock.borrowed = tcp.sock.borrowed
+    tcp.sock.fd = -1
+    return new TlsLink(taken)
+}
+
+/// The client handshake on `link`, which is deleted when it fails.
+fn clientShake(link: *TlsLink, host: String, config: *TlsClientConfig) -> Result<TlsStream, i32> {
+    // The TLS layer takes the name as a C string: a NUL would cut what is verified short of what the caller meant.
+    for i in 0..host.length() {
+        if host.at(i) == 0 {
+            delete link
+            return Result.Err(ERR_TLS)
+        }
+    }
+    local over: TlsTransport = link
+    local code := handshakeError(link, tlsClientOverWith(&link.tls, over, host.cstr(), config))
+    if code != 0 {
+        delete link
+        return Result.Err(code)
+    }
+    return Result.Ok(TlsStream(link))
 }
 
 /// What a parked TCP connection has to tell. When nothing, its receive buffer is given back for the time of the wait. At the
@@ -913,18 +961,18 @@ export fn connectTls(ctx: *FiberContext, host: String, port: u16) -> Result<TlsS
 /// `connectTls` that offers the application protocols `protocols` (ALPN), the most wanted first, such as "h2" and "http/1.1".
 /// `protocol` of the stream says which one the server chose.
 export fn connectTls(ctx: *FiberContext, host: String, port: u16, protocols: Vec<String>) -> Result<TlsStream, i32> {
-    local tcp := connectTcp(ctx, host.clone(), port)
-    if tcp.isErr() { return Result.Err(tcp.unwrapErr()) }
-    local link := new TlsLink(tcp.unwrap())
-    local over: TlsTransport = link
     local config := TlsClientConfig()
     config.protocols = protocols
-    local code := handshakeError(link, tlsClientOverWith(&link.tls, over, host.cstr(), &config))
-    if code != 0 {
-        delete link
-        return Result.Err(code)
-    }
-    return Result.Ok(TlsStream(link))
+    return connectTls(ctx, host, port, &config)
+}
+
+/// `connectTls` with a TLS configuration of xl-xls for this connection: `roots` to trust in place of those of the process,
+/// `credentials` to show a server that asks for a certificate, `protocols` (ALPN) and the versions. The configuration and what
+/// it points to must live until the call returns, a `session` until the stream is closed.
+export fn connectTls(ctx: *FiberContext, host: String, port: u16, config: *TlsClientConfig) -> Result<TlsStream, i32> {
+    local tcp := connectTcp(ctx, host.clone(), port)
+    if tcp.isErr() { return Result.Err(tcp.unwrapErr()) }
+    return clientShake(new TlsLink(tcp.unwrap()), host, config)
 }
 
 /// Accepts TLS connections: the TCP listener of `listenTcp` with the certificate and key of the server.
@@ -958,15 +1006,8 @@ export class TlsListener {
     /// listener. It takes over the connection: `tcp` is closed afterwards, whatever the result. A `tcp` with bytes that were received
     /// and not read gives `ERR_TLS`.
     fn handshake(self, tcp: *TcpStream) -> Result<TlsStream, i32> {
-        // Bytes that came as plain text must not pass for bytes of the TLS stream (the STARTTLS injection).
-        if tcp.buffered() > 0 {
-            tcp.close()
-            return Result.Err(ERR_TLS)
-        }
-        local taken := TcpStream(tcp.sock.ctx, tcp.sock.fd)
-        taken.sock.borrowed = tcp.sock.borrowed
-        tcp.sock.fd = -1
-        local link := new TlsLink(taken)
+        local link := takeOver(tcp)
+        if link == nil { return Result.Err(ERR_TLS) }
         local over: TlsTransport = link
         local config := TlsServerConfig(&self.creds)
         for p in self.protocols { config.protocols.push(p.clone()) }
