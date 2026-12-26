@@ -1,5 +1,4 @@
 // FiberContext semantics: run / runOne / runFor / poll / pollOne, stop and restart, timers, join, dispatch, recycling.
-// Imports the modules directly: xlc rc.6 loses closure types when a generic is reached through a module named `index`.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
 from "../src/runtime" import FiberContext, Task, nowMs
 

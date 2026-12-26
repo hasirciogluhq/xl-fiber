@@ -3,9 +3,11 @@ from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectT
 from "std" import String, Vec, Result, format
 from "std/os/process" import id, Command
 from "std/sys" import sysWrite
-from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle, TlsConn, TlsTransport, TlsServerConfig, TlsCredentials, TLS_OK
+from "github.com/hasirciogluhq/xl-xls/record" import sendRecord
+from "github.com/hasirciogluhq/xl-xls" import tlsServerOverWith, tlsWrite, tlsClose, tlsLoadCredentials, tlsFreeCredentials
 from "../src/runtime" import FiberContext, nowMs
-from "../src/net" import TcpStream, TlsStream, TlsListener, connectTcp, connectTls, listenTcp, listenTls
+from "../src/net" import TcpStream, TlsStream, TlsListener, PeerState,connectTcp, connectTls, listenTcp, listenTls
 from "../src/net" import ERR_CERT, ERR_TLS, ERR_END, ERR_TOO_LONG, ERR_TRUNCATED
 from "../src/fiber" import ERR_CLOSED, ERR_CANCELLED, ERR_TIMED_OUT
 from "../src/group" import TaskGroup
@@ -677,6 +679,200 @@ fn severalThreads(t: *T) {
     expectEq(t, good, 30)
 }
 
+fn state(s: PeerState) -> i64 {
+    switch s {
+        case PeerState.Quiet { return 0 }
+        case PeerState.Closed { return 1 }
+        case PeerState.Data { return 2 }
+    }
+}
+
+/// The transport of a server of xl-xls on a TcpStream. It drives what `TlsListener` does not do: session tickets, key updates and
+/// records sent in two pieces.
+class Wire {
+    tcp: TcpStream
+    held: String            // what was to be sent while `hold` was set
+    hold: bool
+
+    fn init(self, tcp: TcpStream) {
+        self.tcp = tcp
+        self.held = String()
+        self.hold = false
+    }
+}
+
+impl TlsTransport for Wire {
+    fn read(self, buf: *u8, n: usize) -> isize {
+        local piece := String()
+        if self.tcp.read(&piece, n).isErr() { return -1 }
+        for i in 0..piece.length() { buf[i] = piece.at(i) }
+        return piece.length() as isize
+    }
+
+    fn write(self, data: *u8, n: usize) -> bool {
+        local bytes := String()
+        for i in 0..n { bytes.push(data[i]) }
+        if self.hold {
+            self.held.append(bytes.asStr())
+            return true
+        }
+        return self.tcp.write(&bytes).isOk()
+    }
+}
+
+fn say(conn: *TlsConn, text: str) { tlsWrite(conn, text.ptr, text.len) }
+
+/// A NewSessionTicket (RFC 8446 section 4.6.1). The server of xl-xls sends one only to a client that asks to resume, which the
+/// clients of this package do not; other servers may send one unasked.
+define TICKET = "\x04\x00\x00\x12\x00\x00\x0e\x10\x01\x02\x03\x04\x01\x00\x00\x04tick\x00\x00"
+
+fn sendTicket(conn: *TlsConn) {
+    local message: str = TICKET
+    sendRecord(conn, 22, message.ptr, message.len)
+}
+
+/// Session tickets and key updates are not data: `peerState` takes them in, and the stream stays good for a read that a timeout
+/// ends. A record that came in part, and data, are `Data` and stay readable; close_notify is `Closed`.
+fn peerStateOverTickets(t: *T) {
+    local dir := trusted(t, "tickets")
+    local creds := TlsCredentials { }
+    local cert := format("{}/cert.pem", &dir)
+    local key := format("{}/key.pem", &dir)
+    expectEq(t, tlsLoadCredentials(&creds, cert.cstr(), key.cstr()) as i64, TLS_OK as i64)
+    local ctx := FiberContext()
+    local plain := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local done := false
+    ctx.spawn(|| {
+        local wire: *Wire = nil
+        local conn := TlsConn { }
+        local shake := ctx.spawn(|| {
+            wire = new Wire(plain.accept().unwrap())
+            local over: TlsTransport = wire
+            local config := TlsServerConfig(&creds)
+            expectEq(t, tlsServerOverWith(&conn, over, &config) as i64, TLS_OK as i64)
+        })
+        local c := dial(&ctx, plain.port())
+        shake.join()
+        sendTicket(&conn)
+        sendTicket(&conn)
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 0)
+        local got := String()
+        expectFalse(t, ctx.timeout(20, || { expectEq(t, code(c.read(&got, 10)), ERR_TIMED_OUT) }))
+        expectTrue(t, c.isOpen())
+
+        wire.hold = true                                                  // half a record, then the rest
+        say(&conn, "split")
+        wire.hold = false
+        local half := wire.held.length() / 2
+        wire.tcp.write(wire.held.asStr()[0..half])
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 2)
+        expectEq(t, state(c.peerState()), 2)
+        wire.tcp.write(wire.held.asStr()[half..wire.held.length()])
+        expectEq(t, c.readExact(&got, 5).unwrap() as i64, 5)
+        expectEqStr(t, got.asStr(), "split")
+
+        sendTicket(&conn)                                                 // a ticket and data together
+        say(&conn, "after")
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 2)
+        got.clear()
+        expectEq(t, c.readExact(&got, 5).unwrap() as i64, 5)
+        expectEqStr(t, got.asStr(), "after")
+
+        conn.updateDue = true                                             // new keys in front of the data
+        say(&conn, "new")
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 2)
+        got.clear()
+        expectEq(t, c.readExact(&got, 3).unwrap() as i64, 3)
+        expectEqStr(t, got.asStr(), "new")
+        expectEq(t, state(c.peerState()), 0)
+
+        say(&conn, "ab")                                                  // two records that one `peerState` takes
+        say(&conn, "cd")
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 2)
+        got.clear()
+        expectTrue(t, ctx.timeout(500, || { expectEq(t, c.readExact(&got, 4).unwrap() as i64, 4) }))
+        expectEqStr(t, got.asStr(), "abcd")
+
+        tlsClose(&conn)
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 1)
+        expectEq(t, state(c.peerState()), 1)
+        expectEq(t, c.read(&got, 10).unwrap() as i64, 0)
+        wire.tcp.close()
+        delete wire
+        done = true
+    })
+    ctx.run()
+    tlsFreeCredentials(&creds)
+    expectTrue(t, done)
+}
+
+/// The end of a stream with and without close_notify, and a forged record, found by `peerState`; the reads report the same after.
+fn peerStateOfAnEndedStream(t: *T) {
+    local dir := trusted(t, "ends")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local done := false
+    ctx.spawn(|| {
+        local server := ctx.spawn(|| {
+            local a := l.accept().unwrap()
+            a.write("abc")
+            a.link.tcp.close()
+            local b := l.accept().unwrap()
+            inject(&b, FORGED_RECORD)
+            local c := l.accept().unwrap()
+            c.close()
+        })
+        local got := String()
+        local a := dial(&ctx, l.port())
+        local b := dial(&ctx, l.port())
+        local c := dial(&ctx, l.port())
+        server.join()
+        ctx.sleepFor(20)
+        expectEq(t, state(a.peerState()), 2)
+        expectEq(t, a.readExact(&got, 3).unwrap() as i64, 3)
+        expectEq(t, state(a.peerState()), 1)
+        expectEq(t, code(a.read(&got, 10)), ERR_TRUNCATED)
+        expectEq(t, state(b.peerState()), 1)
+        expectEq(t, code(b.read(&got, 10)), ERR_TLS)
+        expectEq(t, state(c.peerState()), 1)
+        expectEq(t, c.read(&got, 10).unwrap() as i64, 0)
+        done = true
+    })
+    ctx.run()
+    expectTrue(t, done)
+}
+
+/// A slice goes out over TLS as it is, without a copy into a String.
+fn writingSlicesOverTls(t: *T) {
+    local dir := trusted(t, "slice")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local data := pattern(1000000)
+    local done := false
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        local got := String()
+        s.readAll(&got)
+        expectTrue(t, got.equals(data.asStr()[7..999000]))
+        done = true
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        expectTrue(t, c.setNoDelay(true))
+        expectEq(t, c.write(data.asStr()[7..999000]).unwrap() as i64, 998993)
+        c.close()
+        expectEq(t, code(c.write("x")), ERR_CLOSED)
+    })
+    ctx.run()
+    expectTrue(t, done)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -699,5 +895,8 @@ fn severalThreads(t: *T) {
     test(&s, "an alert leaves the writing side to the writer", alertsLeaveTheWriter)
     test(&s, "100 connections at once", manyFibers)
     test(&s, "three threads serve TLS from one port", severalThreads)
+    test(&s, "peerState takes in tickets and key updates", peerStateOverTickets)
+    test(&s, "peerState of an ended stream", peerStateOfAnEndedStream)
+    test(&s, "write of a str slice", writingSlicesOverTls)
     return suiteRun(&s)
 }

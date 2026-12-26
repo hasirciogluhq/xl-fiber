@@ -3,7 +3,7 @@ from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectT
 from "std" import String, Option, ipv4
 from "../src/runtime" import FiberContext, nowMs
 from "../src/fiber" import ERR_CLOSED, ERR_TIMED_OUT
-from "../src/net" import TcpStream, TcpListener, UdpSocket, listenTcp, connectTcp, bindUdp, ERR_END, ERR_TOO_LONG, ERR_ADDRESS
+from "../src/net" import TcpStream, TcpListener, UdpSocket, listenTcp, connectTcp, bindUdp, PeerState, ERR_END, ERR_TOO_LONG, ERR_ADDRESS
 from "../src/group" import TaskGroup
 
 fn listenHere(ctx: *FiberContext) -> TcpListener { return listenTcp(ctx, String("127.0.0.1"), 0).unwrap() }
@@ -243,6 +243,97 @@ fn happyEyeballs(t: *T) {
     expectEq(t, refused.pending() as i64, 0)
 }
 
+fn state(s: PeerState) -> i64 {
+    switch s {
+        case PeerState.Quiet { return 0 }
+        case PeerState.Closed { return 1 }
+        case PeerState.Data { return 2 }
+    }
+}
+
+/// `peerState` tells a quiet peer, waiting bytes and a closed one apart, without waiting and without losing a byte.
+fn peerStates(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        local s := l.accept().unwrap()
+        local start := nowMs()
+        expectEq(t, state(c.peerState()), 0)
+        expectTrue(t, nowMs() - start < 50)
+        s.write("xy")
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 2)
+        expectEq(t, state(c.peerState()), 2)
+        local got := String()
+        expectEq(t, c.readExact(&got, 2).unwrap() as i64, 2)
+        expectEqStr(t, got.asStr(), "xy")
+        expectEq(t, state(c.peerState()), 0)
+        s.finish()
+        ctx.sleepFor(20)
+        expectEq(t, state(c.peerState()), 1)
+        expectEq(t, state(c.peerState()), 1)
+        expectEq(t, c.read(&got, 1).unwrap() as i64, 0)
+        c.close()
+        expectEq(t, state(c.peerState()), 1)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A slice goes out as it is, all of it, also when it is more than the socket buffers hold.
+fn writingSlices(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    local data := String()
+    for i in 0..8000000 { data.push((i % 251) as u8) }
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        local got := String()
+        s.readAll(&got)
+        expectTrue(t, got.equals(data.asStr()[3..7999000]))
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        expectEq(t, c.write(data.asStr()[3..7999000]).unwrap() as i64, 7998997)
+        expectEq(t, c.write("").unwrap() as i64, 0)
+        c.close()
+        expectEq(t, c.write("x").unwrapErr() as i64, ERR_CLOSED)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Two small writes and an answer, many times over: Nagle's algorithm would hold each second write for a delayed
+/// acknowledgement, some 40 ms on Linux. Both the connecting and the accepted side send at once.
+fn smallWritesLeaveAtOnce(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        while s.readLine(10).unwrap().isSome() {
+            s.write("o")
+            s.write("k\n")
+        }
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        local start := nowMs()
+        for i in 0..30 {
+            c.write("h")
+            c.write("i\n")
+            expectEqStr(t, c.readLine(10).unwrap().unwrap().asStr(), "ok")
+        }
+        expectTrue(t, nowMs() - start < 400)
+        expectTrue(t, c.setNoDelay(false))
+        expectTrue(t, c.setNoDelay(true))
+        c.close()
+        expectFalse(t, c.setNoDelay(true))
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -254,5 +345,8 @@ fn happyEyeballs(t: *T) {
     test(&s, "connect: refused, bad address, by name", connecting)
     test(&s, "connect by name: the next address when one refuses", happyEyeballs)
     test(&s, "UDP", datagrams)
+    test(&s, "peerState: quiet, data, closed", peerStates)
+    test(&s, "write of a str slice", writingSlices)
+    test(&s, "small writes leave at once", smallWritesLeaveAtOnce)
     return suiteRun(&s)
 }

@@ -32,8 +32,8 @@ Verified in this project. Short notes only.
   and `F` on its method, as `Future<T>.spawn(f)` does.
 - A closure made inside another closure captures the outer closure's environment. If it outlives the outer one
   (posted, spawned), it dangles: use `local p := &x` then `move || { *p … }`.
-- **Bug:** a generic function that takes a closure fails (`__closureN has no field x`) when it is reached through a
-  module named `index`; importing the defining module directly works. That's why the tests import `../runtime` etc.
+- Gone by rc.22: a generic function that takes a closure failed (`__closureN has no field x`) when it was reached through
+  a module named `index` (seen with rc.6). `test/index.test.xl` keeps it that way.
 
 ## Compile-time and low level
 - `#if os == "macos"` / `arch == "aarch64"`, `#elif`, `#else`, `#error "msg"`.

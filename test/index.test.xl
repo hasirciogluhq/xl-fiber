@@ -1,0 +1,48 @@
+// The generic functions and classes that take closures, reached through the package index. xlc rc.6 lost the type of a closure
+// on that path; this keeps it from coming back.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
+from "../src" import FiberContext, TaskGroup, Future, Mutex, Channel, Runtime, blocking
+
+fn onOneThread(t: *T) {
+    local ctx := FiberContext()
+    local sum: i64 = 0
+    local f := Future<i64>(&ctx)
+    local m := Mutex(&ctx)
+    local ch := Channel<i64>(&ctx, 4)
+    ctx.spawn(|| {
+        expectTrue(t, ctx.timeout(1000, || { sum += 1 }))
+        ctx.shield(|| { sum += 1 })
+        blocking(&ctx, || { sum += 1 })
+        ctx.dispatch(|| { sum += 1 })
+        local at := &sum
+        ctx.post(move || { *at += 1 })
+        m.with(|| { sum += 1 })
+        local group := TaskGroup(&ctx)
+        group.spawn(|| { ch.send(1) })
+        group.wait()
+        sum += ch.recv().unwrap()
+        f.spawn(|| { return 1 as i64 })
+        sum += f.get().unwrap()
+    })
+    ctx.run()
+    expectEq(t, sum, 8)
+}
+
+fn acrossThreads(t: *T) {
+    local (a, b, c) = (0, 0, 0)                     // one for each task: they run on two threads
+    local (pa, pb, pc) = (&a, &b, &c)
+    local rt := Runtime(2)
+    expectTrue(t, rt.blockOn(move |ctx: *FiberContext| { ctx.shield(|| { *pa += 1 }) }))
+    rt.spawnOn(0, move |ctx: *FiberContext| { ctx.timeout(1000, || { *pb += 1 }) })
+    rt.spawn(move |ctx: *FiberContext| { *pc += 1 })
+    rt.wait()                                       // ends the threads
+    expectEq(t, (a + b + c) as i64, 3)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "closures through the index", onOneThread)
+    test(&s, "closures of a runtime through the index", acrossThreads)
+    return suiteRun(&s)
+}

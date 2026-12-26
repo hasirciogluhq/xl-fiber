@@ -60,11 +60,21 @@ from "github.com/hasirciogluhq/xl-fiber/channel" import Channel
 
 More in `examples/`: `tour.xl` shows most pieces, `echo.xl` is a TCP server.
 
-Import modules such as `runtime` and `channel` directly. Because of a compiler bug, generic functions that take closures
-fail when they are reached through `index`.
+The package index (`github.com/hasirciogluhq/xl-fiber`) exports everything; a module such as `runtime` or `channel` can
+also be imported on its own.
 
 A closure made with `||` uses the variables of the function around it. When the fiber may outlive that function, or is
 started in a loop, use `move ||` and hand it pointers: `local rt := &ctx`.
+
+## Connections
+
+- **Writing:** `write` takes a `str` slice or a `String` and sends all of it, without a copy. The result is its length, or
+  why not all of it went; how much did go is then not known.
+- **Idle connections:** `peerState()` tells, without waiting, whether the peer is `Quiet`, has `Closed`, or has sent
+  `Data` that nothing has read. A pool asks it before it uses a connection again. Over TLS, session tickets and key
+  updates do not count as data.
+- **TCP_NODELAY:** on for connections from `connectTcp`, a listener, `connectTls` and `TlsListener`, so small writes
+  leave at once. `setNoDelay(false)` lets the system gather them.
 
 ## TLS
 
@@ -103,7 +113,7 @@ while true {
 ```sh
 xl test                                        # build and run test/*.test.xl
 xl run examples/tour.xl
-test/run.sh                                    # what CI runs: -O0 and -O2, and the examples
+test/run.sh                                    # what CI runs: -O0, -O2 and -O3, and the examples
 ```
 
 CI runs on Linux (x86-64, arm64) and Windows (x86-64). The macOS runners are off for now, so the macOS code is only
@@ -121,7 +131,7 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
 - `connectTcp` follows RFC 8305 (Happy Eyeballs): a new attempt every 250 ms while one is pending. A timeout does not cut the DNS
   lookup short.
 - A TLS session ticket or key update counts as the TLS layer having begun to read: a timeout that lands right after one,
-  before the data, breaks the stream.
+  before the data, breaks the stream. `peerState` takes in what has already come.
 - A fiber that computes for long without waiting holds up its context; call `yieldNow` or use `blocking`.
 - On Windows only sockets are watched; pipes are retried every millisecond.
 - Unix sockets are not on Windows, nor on CPUs other than x86-64 and arm64. `listenUnix` does not remove a socket file left by an

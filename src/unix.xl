@@ -11,7 +11,7 @@ from "std/collections/result" import Result
 from "std/sys" import sysClose, sysSetNonBlocking, sysTcpSocket, sysUnlink
 from "blocking" import blocking
 from "runtime" import FiberContext
-from "net" import TcpStream, TcpListener, ERR_ADDRESS
+from "net" import TcpStream, TcpListener, PeerState, ERR_ADDRESS
 
 export define ERR_UNSUPPORTED = -1000010    // Unix domain sockets are not available on this system
 
@@ -138,8 +138,10 @@ export class UnixStream {
     fn readExact(self, out: *String, n: usize) -> Result<usize, i32> { return self.tcp.readExact(out, n) }
     fn readLine(self, max: usize) -> Result<Option<String>, i32> { return self.tcp.readLine(max) }
     fn readAll(self, out: *String) -> Result<usize, i32> { return self.tcp.readAll(out) }
+    fn write(self, data: str) -> Result<usize, i32> { return self.tcp.write(data) }
     fn write(self, data: *String) -> Result<usize, i32> { return self.tcp.write(data) }
     fn write(self, data: String) -> Result<usize, i32> { return self.tcp.write(&data) }
+    fn peerState(self) -> PeerState { return self.tcp.peerState() }
     fn close(self) { self.tcp.close() }
     fn isOpen(self) -> bool { return self.tcp.isOpen() }
 }

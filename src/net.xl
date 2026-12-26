@@ -69,7 +69,18 @@ class Socket {
     }
 }
 
-/// A TCP connection. What was received and not yet asked for is buffered, so `read`, `readExact` and `readLine` mix freely.
+/// What an idle connection holds, as `peerState` found it without waiting.
+export enum PeerState {
+    /// Open, and nothing has come.
+    Quiet
+    /// The peer ended the stream, or the connection failed or is closed.
+    Closed
+    /// Bytes have come that nothing has read yet. They stay readable.
+    Data
+}
+
+/// A TCP connection. What was received and not yet asked for is buffered, so `read`, `readExact` and `readLine` mix freely. It sends
+/// small writes at once (TCP_NODELAY) when it comes from `connectTcp` or a listener; `setNoDelay(false)` gathers them again.
 export class TcpStream {
     sock: Socket
     ahead: String           // received, from `taken` on not yet handed out
@@ -133,9 +144,10 @@ export class TcpStream {
         return Result.Ok(total)
     }
 
-    /// Sends all of `data`, suspending while the peer is slow to take it.
-    fn write(self, data: *String) -> Result<usize, i32> {
-        local (from0, n) = (data.cstr() as usize, data.length())
+    /// Sends all of `data`, suspending while the peer is slow to take it. The result is `data.len`, or why not all of it went; how
+    /// much did go is then not known.
+    fn write(self, data: str) -> Result<usize, i32> {
+        local (from0, n) = (data.ptr as usize, data.len)
         local done: usize = 0
         while done < n {
             if self.sock.fd < 0 { return Result.Err(ERR_CLOSED) }
@@ -151,7 +163,26 @@ export class TcpStream {
         return Result.Ok(n)
     }
 
-    fn write(self, data: String) -> Result<usize, i32> { return self.write(&data) }
+    fn write(self, data: *String) -> Result<usize, i32> { return self.write(data.asStr()) }
+    fn write(self, data: String) -> Result<usize, i32> { return self.write(data.asStr()) }
+
+    /// Turns TCP_NODELAY on or off; false when the connection is closed or the system refuses.
+    fn setNoDelay(self, on: bool) -> bool { return self.sock.fd >= 0 && sysSetNoDelay(self.sock.fd, on) == 0 }
+
+    /// Whether an idle connection can still be used, without waiting; a pool asks before the next request. A byte that has come is
+    /// taken into the buffer, so the next read returns it.
+    fn peerState(self) -> PeerState {
+        if !self.isOpen() { return PeerState.Closed }
+        if self.buffered() > 0 { return PeerState.Data }
+        if self.sock.reader != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
+        local byte: [u8; 1] = [0; 1]
+        local r := sysRead(self.sock.fd, &byte[0], 1)
+        if r > 0 {
+            self.ahead.append(byte[0..1])
+            return PeerState.Data
+        }
+        return r < 0 && sysWouldBlock(r as i64) ? PeerState.Quiet : PeerState.Closed
+    }
 
     /// Ends sending: the peer reads the end of the stream, and what it still sends can be read here.
     fn finish(self) -> bool { return self.sock.fd >= 0 && sysShutdownWrite(self.sock.fd) == 0 }
@@ -230,6 +261,7 @@ export class TcpListener {
             local fd := sysTcpAccept(self.sock.fd)
             if fd >= 0 {
                 sysSetNonBlocking(fd, true)
+                sysSetNoDelay(fd, true)
                 return Result.Ok(TcpStream(self.sock.ctx, fd))
             }
             if !sysWouldBlock(fd as i64) { return Result.Err(fd) }
@@ -369,7 +401,10 @@ export fn connectTcp(ctx: *FiberContext, host: String, port: u16) -> Result<TcpS
             }
         }
     }
-    if race.won >= 0 { return Result.Ok(TcpStream(ctx, race.fd)) }
+    if race.won >= 0 {
+        sysSetNoDelay(race.fd, true)
+        return Result.Ok(TcpStream(ctx, race.fd))
+    }
     return Result.Err(race.lastError)
 }
 
@@ -379,6 +414,9 @@ fn startAttempt(group: *TaskGroup, ctx: *FiberContext, ip: IpAddr, port: u16, ra
     group.spawn(move || { attempt(ctx, ip, port, race, at) })
     group.spawn(move || { ticker(ctx, race.done, at as i64 + 1) })
 }
+
+/// The most `peerState` takes from a socket to look for application data: session tickets and key updates are far smaller.
+define PROBE_LIMIT = 65536
 
 /// The TLS layer's transport and state. It lives on the heap, because the TLS layer keeps the address of its transport. Reads and
 /// writes suspend the fiber like the TCP ones. The TLS layer reports a failed read of its transport as the end of the stream, so why
@@ -392,6 +430,10 @@ class TlsLink {
     writeFailure: i32
     reading: *Fiber         // the fiber inside `tlsRead`, which sends nothing but alerts
     closing: bool           // closing down: a send that would wait is not tried
+    inbox: String           // taken from the socket by `gather`; from `served` on the TLS layer has not had it yet
+    served: usize
+    probing: bool           // `peerState` runs: the TLS layer gets the whole records of `inbox`, up to `limit`, and no more
+    limit: usize
 
     fn init(self, tcp: TcpStream) {
         self.tcp = tcp
@@ -402,14 +444,59 @@ class TlsLink {
         self.writeFailure = 0
         self.reading = nil
         self.closing = false
-        // TLS sends whole records, and a handshake several in a row: Nagle's algorithm would hold the second one until the peer
-        // acknowledges the first, which it delays by some 40 ms.
-        sysSetNoDelay(self.tcp.sock.fd, true)
+        self.inbox = String()
+        self.served = 0
+        self.probing = false
+        self.limit = 0
+    }
+
+    fn held(self) -> usize { return self.inbox.length() - self.served }
+
+    /// Moves what the socket holds into `inbox`, without waiting. Closed: the stream has ended or failed. Data: more than an idle
+    /// connection has a reason to send.
+    fn gather(self) -> PeerState {
+        local piece: [u8; 1024] = [0; 1024]
+        while self.held() < PROBE_LIMIT {
+            local r := sysRead(self.tcp.sock.fd, &piece[0], 1024)
+            if r <= 0 { return r < 0 && sysWouldBlock(r as i64) ? PeerState.Quiet : PeerState.Closed }
+            self.inbox.append(piece[0..r as usize])
+        }
+        return PeerState.Data
+    }
+
+    /// Where the last whole TLS record of `inbox` ends (RFC 8446 section 5.1: a 5-byte header, the length in its last two).
+    fn wholeRecords(self) -> usize {
+        local at := self.served
+        while at + 5 <= self.inbox.length() {
+            local end := at + 5 + ((self.inbox.at(at + 3) as usize << 8) | self.inbox.at(at + 4) as usize)
+            if end > self.inbox.length() { break }
+            at = end
+        }
+        return at
+    }
+
+    /// Hands the TLS layer what `inbox` holds; 0 when there is nothing to hand out.
+    fn serve(self, buf: *u8, n: usize) -> usize {
+        local have := (self.probing ? self.limit : self.inbox.length()) - self.served
+        local k := have < n ? have : n
+        for i in 0..k { buf[i] = self.inbox.at(self.served + i) }
+        self.served += k
+        if self.served == self.inbox.length() {
+            self.inbox.clear()
+            self.served = 0
+            self.limit = 0
+        }
+        return k
     }
 }
 
 impl TlsTransport for TlsLink {
     fn read(self, buf: *u8, n: usize) -> isize {
+        if self.held() > 0 {
+            local k := self.serve(buf, n)
+            if k > 0 { return k as isize }
+        }
+        if self.probing { return -1 }
         while true {
             if self.tcp.sock.fd < 0 {
                 self.readFailure = ERR_CLOSED
@@ -537,8 +624,9 @@ export class TlsStream {
         return Result.Ok(total)
     }
 
-    /// Sends all of `data`, suspending while the peer is slow to take it.
-    fn write(self, data: *String) -> Result<usize, i32> {
+    /// Sends all of `data`, suspending while the peer is slow to take it. The result is `data.len`, or why not all of it went; how
+    /// much did go is then not known, and the stream is broken.
+    fn write(self, data: str) -> Result<usize, i32> {
         local l := self.link
         if l != nil && l.broken { return Result.Err(ERR_TLS) }
         if !self.isOpen() { return Result.Err(ERR_CLOSED) }
@@ -546,14 +634,59 @@ export class TlsStream {
         if l.tcp.sock.writer != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
         l.writeFailure = 0
         // `broken` afterwards: the reading side failed while this one was waiting, and its alert took the buffer.
-        if !tlsWrite(&l.tls, data.cstr(), data.length()) || l.broken {
+        if !tlsWrite(&l.tls, data.ptr, data.len) || l.broken {
             l.broken = true
             return Result.Err(l.writeFailure != 0 ? l.writeFailure : ERR_TLS)
         }
-        return Result.Ok(data.length())
+        return Result.Ok(data.len)
     }
 
-    fn write(self, data: String) -> Result<usize, i32> { return self.write(&data) }
+    fn write(self, data: *String) -> Result<usize, i32> { return self.write(data.asStr()) }
+    fn write(self, data: String) -> Result<usize, i32> { return self.write(data.asStr()) }
+
+    /// Turns TCP_NODELAY on or off, as on a `TcpStream`.
+    fn setNoDelay(self, on: bool) -> bool { return self.link != nil && self.link.tcp.setNoDelay(on) }
+
+    /// Whether an idle connection can still be used, without waiting; a pool asks before the next request. Records that carry no
+    /// data, such as session tickets and key updates, are taken in and do not count. `Data` also stands for a record that has come
+    /// in part, since what it holds is not known; it stays readable.
+    fn peerState(self) -> PeerState {
+        if !self.isOpen() { return PeerState.Closed }
+        if self.buffered() > 0 { return PeerState.Data }
+        local l := self.link
+        if l.ended { return PeerState.Closed }
+        if l.tcp.sock.reader != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
+        if l.tls.plainLen > 0 { return PeerState.Data }
+        local arrived := l.gather()
+        local whole := l.wholeRecords()
+        if whole > l.served {
+            self.ahead.reserve(CHUNK)
+            l.limit = whole
+            l.probing = true
+            l.reading = l.tcp.sock.ctx.running()
+            local r := tlsRead(&l.tls, &self.ahead.ptr[self.ahead.len], CHUNK)
+            l.reading = nil
+            l.probing = false
+            if r > 0 {
+                self.ahead.len += r as usize
+                self.ahead.ptr[self.ahead.len] = 0
+                return PeerState.Data
+            }
+            if r < 0 {
+                l.broken = true
+                return PeerState.Closed
+            }
+            if l.tls.closedByPeer {
+                l.ended = true
+                return PeerState.Closed
+            }
+            // xl-xls has no read that stops where the records stop: it took the end of what it was given for the end of the
+            // stream. It failed before the first byte of a record, so only this mark has to be taken back.
+            l.tls.eof = false
+        }
+        if arrived != PeerState.Quiet { return arrived }
+        return l.held() > 0 ? PeerState.Data : PeerState.Quiet
+    }
 
     /// Sends the close_notify alert and closes the connection, which `drop` does too.
     fn close(self) {
@@ -609,7 +742,7 @@ export class TlsStream {
         }
         if l.broken { return ERR_TLS }
         if l.ended { return l.tls.closedByPeer ? 0 : ERR_TRUNCATED }
-        if l.tls.plainLen == 0 {
+        if l.tls.plainLen == 0 && l.held() == 0 {
             // Waiting here first means an interruption leaves the TLS state alone: nothing has been read from the record layer.
             local w := l.tcp.sock.await(false)
             if w != 0 { return w }
