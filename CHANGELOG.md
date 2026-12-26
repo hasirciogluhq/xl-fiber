@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.3.0...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* **http:** HttpServer.maxBody, the limit of a request body ([#12](https://github.com/hasirciogluhq/xl-fiber/issues/12)) ([fb18e2b](https://github.com/hasirciogluhq/xl-fiber/commit/fb18e2ba312b5ca175de5c59927d9faa9848623d))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.2.1...v0.3.0) (2026-12-25)
 
 
