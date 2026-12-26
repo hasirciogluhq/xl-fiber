@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.6.0...v0.7.0) (2026-12-26)
+
+
+### Features
+
+* park idle connections without a fiber, add shutdownRead ([36323c8](https://github.com/hasirciogluhq/xl-fiber/commit/36323c8f9a85d7864871b974345b317ed320d17f))
+
 ## [0.6.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.5.0...v0.6.0) (2026-12-26)
 
 
