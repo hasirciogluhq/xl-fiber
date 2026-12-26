@@ -3,7 +3,7 @@ from "std" import Suite, T, suiteInit, test, suiteRun, expectEqStr
 from "../src/index" import version
 
 fn versionString(t: *T) {
-    expectEqStr(t, version(), "0.7.0") // x-release-please-version
+    expectEqStr(t, version(), "0.7.1") // x-release-please-version
 }
 
 @entry fn main() -> i32 {

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/hasirciogluhq/xl-fiber/compare/v0.7.0...v0.7.1) (2026-12-26)
+
+
+### Performance
+
+* fewer system calls per request ([d00e739](https://github.com/hasirciogluhq/xl-fiber/commit/d00e739ab2339513c45521a7f465728565a2c75d))
+
 ## [0.7.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.6.0...v0.7.0) (2026-12-26)
 
 
