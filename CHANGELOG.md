@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/hasirciogluhq/xl-fiber/compare/v0.7.1...v0.8.0) (2026-12-26)
+
+
+### Features
+
+* TLS configuration per connection, client handshake, timeout inside shield ([a06ad59](https://github.com/hasirciogluhq/xl-fiber/commit/a06ad5951ec0fb2a7339faa3471b28f17e2b1dc7))
+
 ## [0.7.1](https://github.com/hasirciogluhq/xl-fiber/compare/v0.7.0...v0.7.1) (2026-12-26)
 
 
