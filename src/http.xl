@@ -76,6 +76,7 @@ export class HttpServer {
     answer: fn(*void, *Context)
     timeoutMs: i64          // for each wait on a client: the next request, more of it, or room to send
     maxConnections: usize   // beyond that, clients wait in the queue of the listening socket
+    maxBody: usize          // bytes of a request body; a larger one is answered 413
     open: *HttpConnection
     closing: bool
 
@@ -90,6 +91,7 @@ export class HttpServer {
         self.answer = answer
         self.timeoutMs = 60000
         self.maxConnections = 10000
+        self.maxBody = 1048576
         self.open = nil
         self.closing = false
     }
@@ -101,6 +103,7 @@ export class HttpServer {
         self.open = c
         {
             local requests := Connection(*c, self.answer, self.router)
+            requests.maxBody = self.maxBody
             while !self.closing {
                 c.idle = requests.isIdle()
                 if !requests.receive() { break }
