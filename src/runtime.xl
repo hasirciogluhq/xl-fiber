@@ -25,6 +25,9 @@ export fn openPipe(fds: *i32) -> bool { return sysPipe(fds, true) == 0 }
 /// Milliseconds on the clock timers use.
 export fn nowMs() -> i64 { return sysClockNanos() / 1000000 }
 
+/// `ms` milliseconds after `now`, NEVER when that is out of range.
+fn later(now: i64, ms: i64) -> i64 { return ms < NEVER - now ? now + ms : NEVER }
+
 /// Work another thread hands to a context; `run` is called on the context's own thread, outside any fiber.
 export struct Job { run: fn(*void), arg: *void, next: *Job }
 
@@ -107,7 +110,7 @@ fn tellParked<F>(r: *ParkedWith<F>, woke: Woke) {
         why = Woke.Stopped
     } else if why == Woke.Ready {
         local look := r.record.look
-        local seen := look(r.record.conn)
+        local seen := look(r.record.conn, true)
         if seen.isNone() {
             ctx.listen(&r.record)
             return
@@ -155,6 +158,8 @@ export class FiberContext {
     ioWaiting: usize
     signalWaiting: usize      // fibers only another thread can wake
     sinceIo: usize            // resumptions since the poller was last asked
+    now: i64                  // the reading of the clock of this turn of the loop, when `clockRead`
+    clockRead: bool           // false once a fiber has run or the poller has blocked: `now` is then old
     poller: Poller
     events: Vec<usize>        // what the last wait returned
 
@@ -238,6 +243,10 @@ export class FiberContext {
     /// Whether the caller runs on one of this context's fibers.
     fn inFiber(self) -> bool { return self.current != nil }
 
+    /// Whether an operation may wait before it tries: on a fiber, and not inside `timeout(0, ..)`, which asks for what can be had
+    /// without waiting.
+    fn mayWaitFirst(self) -> bool { return self.current != nil && self.current.pending != 0 }
+
     // ---- from other threads -------------------------------------------------------------------------------------------
 
     /// Keeps `run` waiting for `postRemote` even when no fiber is left, until as many `release` calls came (asio's work guard).
@@ -278,7 +287,7 @@ export class FiberContext {
     }
 
     /// Suspends for `ms` milliseconds. False when interrupted before that.
-    fn sleepFor(self, ms: i64) -> bool { return self.sleepUntil(nowMs() + ms) }
+    fn sleepFor(self, ms: i64) -> bool { return self.suspendFor(nil, 0, NEVER, ms) == Wake.Elapsed }
 
     fn sleepUntil(self, deadline: i64) -> bool { return self.suspend(nil, 0, deadline) == Wake.Elapsed }
 
@@ -365,18 +374,16 @@ export class FiberContext {
 
     /// Suspends the running fiber on the lists of `waits[0..n]` (each entry names its list) until one of them wakes it or the clock
     /// reaches `until`. When the task is already cancelled or out of time it lets the others run once and returns.
-    fn suspend(self, waits: *Waiter, n: usize, until: i64) -> Wake {
+    fn suspend(self, waits: *Waiter, n: usize, until: i64) -> Wake { return self.suspendFor(waits, n, until, NEVER) }
+
+    /// `suspend` with the time of this wait as `until` on the clock or, when `after` is not NEVER, `after` ms from now. No clock
+    /// is read here: the loop does that once for the turn (`settle`), and finds a deadline that has passed already.
+    fn suspendFor(self, waits: *Waiter, n: usize, until: i64, after: i64) -> Wake {
         local fb := self.running()
-        local limit: i64 = NEVER
-        if fb.shields == 0 {
-            if fb.cancelled || (fb.deadline != NEVER && nowMs() >= fb.deadline) {
-                self.unwatch(fb)
-                self.yieldNow()
-                if fb.cancelled { return Wake.Cancelled }
-                fb.expired = true
-                return Wake.TimedOut
-            }
-            limit = fb.deadline
+        if fb.cancelled && fb.shields == 0 {
+            self.unwatch(fb)
+            self.yieldNow()
+            return Wake.Cancelled
         }
         for i in 0..n {
             local w := &waits[i]
@@ -384,12 +391,38 @@ export class FiberContext {
         }
         fb.waits = waits
         fb.waitCount = n
-        fb.ownTime = until <= limit
-        fb.wakeAt = fb.ownTime ? until : limit
-        if fb.wakeAt != NEVER { self.timers.push(fb) }
+        fb.until = until
+        fb.after = after
         fb.parked = true
         self.leave()
         return fb.outcome
+    }
+
+    /// The reading of the clock for this turn of the loop, taken when first asked for. Only the loop may use it: inside a fiber
+    /// it can be as old as the time the fiber has run.
+    fn clock(self) -> i64 {
+        if !self.clockRead {
+            self.now = nowMs()
+            self.clockRead = true
+        }
+        return self.now
+    }
+
+    /// Puts the fiber that has just suspended on the timers, when its wait or a `timeout` around it has a deadline.
+    fn settle(self, fb: *Fiber) {
+        if fb.pending != NEVER { self.begin(fb, self.clock()) }
+        local limit: i64 = fb.shields > 0 ? NEVER : fb.deadline
+        local until := fb.after == NEVER ? fb.until : later(self.clock(), fb.after)
+        fb.ownTime = until <= limit
+        fb.wakeAt = fb.ownTime ? until : limit
+        if fb.wakeAt != NEVER { self.timers.push(fb) }
+    }
+
+    /// Starts the time of the `timeout` of `fb` that has not waited yet; an enclosing deadline that is earlier stays.
+    fn begin(self, fb: *Fiber, now: i64) {
+        local own := later(now, fb.pending)
+        if own < fb.deadline { fb.deadline = own }
+        fb.pending = NEVER
     }
 
     /// Ends the suspension of the parked fiber `fb`: takes it out of everything it waits on and makes it ready.
@@ -457,7 +490,7 @@ export class FiberContext {
     fn awaitIo(self, fd: i32, write: bool) -> isize {
         local r := self.waitIo(fd, write)
         if r != IO_REFUSED { return r }
-        local w := self.suspend(nil, 0, self.ready.isEmpty() ? nowMs() + 1 : 0)
+        local w := self.suspendFor(nil, 0, NEVER, self.ready.isEmpty() ? 1 : 0)
         return w == Wake.Elapsed ? 0 : wakeError(w)
     }
 
@@ -538,8 +571,14 @@ export class FiberContext {
     }
 
     fn fireTimers(self) {
+        local fresh := self.parking.head
+        while fresh != nil && fresh.wakeAt == 0 {           // parked since the last turn: they are at the head
+            fresh.wakeAt = later(self.clock(), fresh.after)
+            self.parking.timers.push(fresh)
+            fresh = fresh.next
+        }
         if self.timers.isEmpty() && self.parking.timers.isEmpty() { return }
-        local now := nowMs()
+        local now := self.clock()
         while !self.parking.timers.isEmpty() && self.parking.timers.first().wakeAt <= now {
             self.unpark(self.parking.timers.first(), Woke.TimedOut)
         }
@@ -554,15 +593,17 @@ export class FiberContext {
     fn drive(self, deadline: i64, once: bool) -> usize {
         if self.current != nil { panic("xl-fiber: a context cannot be run by its own fibers") }
         local count: usize = 0
+        self.clockRead = false
         while !self.stopped() && self.fill(deadline) {
             local fb := self.ready.pop()
             self.current = fb
             self.sched.switchTo(&fb.ctx)
             self.current = nil
-            if fb.done { self.pool.push(fb) }
+            self.clockRead = false
+            if fb.done { self.pool.push(fb) } else if fb.parked { self.settle(fb) }
             count++
             if once { break }
-            if deadline > 0 && (count & 15) == 0 && nowMs() >= deadline { break }
+            if deadline > 0 && (count & 15) == 0 && self.clock() >= deadline { break }
         }
         return count
     }
@@ -582,15 +623,19 @@ export class FiberContext {
                __builtin_atomicLoad(&self.holds, MemoryOrder.seqCst) == 0 {
                 return __builtin_atomicLoad(&self.inbox, MemoryOrder.seqCst) != 0 ? self.fill(deadline) : false
             }
-            local now := nowMs()
+            local now := self.clock()
             if polled && deadline >= 0 && now >= deadline { return false }
             local until: i64 = self.timers.isEmpty() ? NEVER : self.timers.first().wakeAt
             if !self.parking.timers.isEmpty() && self.parking.timers.first().wakeAt < until {
                 until = self.parking.timers.first().wakeAt
             }
             if deadline >= 0 && deadline < until { until = deadline }
-            self.collectIo(until == NEVER ? -1 : until <= now ? 0 : until - now > MAX_WAIT ? MAX_WAIT : (until - now) as i32)
+            local wait: i32 = until == NEVER ? -1 : until <= now ? 0 : until - now > MAX_WAIT ? MAX_WAIT : (until - now) as i32
+            self.collectIo(wait)
+            if wait != 0 { self.clockRead = false }
             polled = true
+            // What the poller readied runs first: the timers are looked at with the reading of the turn after it.
+            if !self.ready.isEmpty() && !self.stopped() { return true }
         }
         return false
     }
@@ -622,13 +667,15 @@ impl FiberContext {
     }
 
     /// What `park` of a stream does: watches `fd` for `ms` milliseconds without a fiber, then runs `f(why)` on a new one. `slot`
-    /// is the stream's pointer to the record, `look` what it can tell without waiting.
-    fn parkOn<F>(self: *FiberContext, slot: **Parked, fd: i32, conn: *void, look: fn(*void) -> Option<Woke>, ms: i64, f: F) {
+    /// is the stream's pointer to the record, `look` what it can tell without waiting; its flag says that the socket was
+    /// reported ready, so that it is worth a read.
+    fn parkOn<F>(self: *FiberContext, slot: **Parked, fd: i32, conn: *void, look: fn(*void, bool) -> Option<Woke>, ms: i64,
+                 f: F) {
         if *slot != nil { panic("xl-fiber: the connection is parked already") }
         local r := new ParkedWith<F>(self, f)
-        local now := nowMs()
         r.record.fd = fd
-        r.record.wakeAt = ms < NEVER - now ? now + ms : NEVER
+        r.record.wakeAt = 0             // fixed by the loop (`fireTimers`), at the reading of the next turn
+        r.record.after = ms
         r.record.heapAt = 0
         r.record.listening = false
         r.record.armed = false
@@ -642,7 +689,7 @@ impl FiberContext {
             start(&r.record, Woke.Stopped)
             return
         }
-        local seen := look(conn)
+        local seen := look(conn, false)
         if seen.isSome() { start(&r.record, seen.unwrap()) } else { self.listen(&r.record) }
     }
 
@@ -673,19 +720,22 @@ impl FiberContext {
         return self.selectOf(&sources as *void as *Source, sizeOf(A) / sizeOf(Source))
     }
 
-    /// Runs `f()` on the running fiber with `ms` milliseconds to finish. When they are over, the wait `f` is in and all later ones
-    /// return early, as with a cancellation, until `f` returns. False when that happened. Timeouts nest; the nearest one counts.
+    /// Runs `f()` on the running fiber with `ms` milliseconds for its waits, counted from the first one: an `f` that does not
+    /// wait costs no reading of the clock. When the time is over, the wait `f` is in and all later ones return early, as with a
+    /// cancellation, until `f` returns. False when that happened. Timeouts nest; the nearest one counts.
     fn timeout<F>(self: *FiberContext, ms: i64, f: F) -> bool {
         local fb := self.running()
+        // Nested, the outer time starts here at the latest, so that the two can be told apart.
+        if fb.pending != NEVER { self.begin(fb, nowMs()) }
         local outer := fb.deadline
         local before := fb.expired
-        local mine := nowMs() + ms
-        if mine < outer { fb.deadline = mine }
+        fb.pending = ms
         fb.expired = false
         f()
         local hit := fb.expired
+        fb.expired = before || (hit && fb.deadline == outer)       // the enclosing deadline was the one that passed
         fb.deadline = outer
-        fb.expired = before || (hit && outer <= mine)
+        fb.pending = NEVER
         return !hit
     }
 

@@ -334,6 +334,73 @@ fn smallWritesLeaveAtOnce(t: *T) {
     expectEq(t, ctx.pending() as i64, 0)
 }
 
+/// One read under a limit, so that a wait that nothing ends shows as a failure and not as a hang.
+fn readSoon(t: *T, ctx: *FiberContext, c: *TcpStream, ms: i64) -> i64 {
+    local got := String()
+    local n: i64 = -1
+    ctx.timeout(ms, || {
+        local r := c.read(&got, 100)
+        n = r.isOk() ? r.unwrap() as i64 : r.unwrapErr() as i64
+    })
+    return n
+}
+
+/// After a short read the next one waits before it reads. Watching the socket has to report what came before: more data,
+/// the end of the stream, and both at once.
+fn waitFirstAfterAShortRead(t: *T) {
+    local ctx := FiberContext()
+    local l := listenHere(&ctx)
+    ctx.spawn(|| {
+        for round in 0..4 {
+            local c := dial(&ctx, l.port())
+            local s := l.accept().unwrap()
+            s.write("a")
+            expectEq(t, readSoon(t, &ctx, &c, 500), 1)                   // short: the next read waits first
+            if round == 0 {
+                s.write("bc")
+                s.close()                                                // data and the end, both there before the wait
+                ctx.sleepFor(20)
+                expectEq(t, readSoon(t, &ctx, &c, 500), 2)
+                expectEq(t, readSoon(t, &ctx, &c, 500), 0)
+            } else if round == 1 {
+                local server := &s
+                ctx.spawn(move || {
+                    server.write("bc")
+                    server.close()                                       // both while the reader waits
+                })
+                expectEq(t, readSoon(t, &ctx, &c, 500), 2)
+                expectEq(t, readSoon(t, &ctx, &c, 500), 0)
+            } else if round == 2 {
+                s.close()                                                // the end alone
+                ctx.sleepFor(20)
+                expectEq(t, readSoon(t, &ctx, &c, 500), 0)
+            } else {
+                expectEq(t, readSoon(t, &ctx, &c, 0), ERR_TIMED_OUT)      // nothing there
+                s.write("d")
+                ctx.sleepFor(20)
+                expectEq(t, readSoon(t, &ctx, &c, 0), 1)                  // `timeout(0, ..)` takes what is there
+                s.write("e")
+                ctx.sleepFor(20)
+                local reader := ctx.spawn(|| {
+                    local got := String()
+                    ctx.sleepFor(1000)                                    // cancelled here
+                    expectEq(t, c.read(&got, 10).unwrap() as i64, 1)     // and still reads what is there
+                })
+                ctx.yieldNow()
+                reader.cancel()
+                reader.join()
+                s.write("f")
+                s.close()
+                ctx.sleepFor(20)
+                expectEq(t, readSoon(t, &ctx, &c, 0), 1)
+                expectEq(t, readSoon(t, &ctx, &c, 0), 0)
+            }
+        }
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -348,5 +415,6 @@ fn smallWritesLeaveAtOnce(t: *T) {
     test(&s, "peerState: quiet, data, closed", peerStates)
     test(&s, "write of a str slice", writingSlices)
     test(&s, "small writes leave at once", smallWritesLeaveAtOnce)
+    test(&s, "the wait after a short read misses nothing", waitFirstAfterAShortRead)
     return suiteRun(&s)
 }

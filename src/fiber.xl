@@ -43,12 +43,15 @@ export class Fiber {
     wakeAt: i64             // key in the timer heap, ms
     heapAt: usize           // 1 + index in the timer heap; 0 when not in it
     ownTime: bool           // `wakeAt` is the time of this wait, not the enclosing deadline
+    until: i64              // when this wait is over by itself, on the `nowMs` clock
+    after: i64              // the same as a time from the first reading of the clock after it began; NEVER: `until` counts
     ioFd: i32               // the descriptor watched, -1 when none
     ioWrite: bool
     signal: *Signal
 
     // interruption
-    deadline: i64           // of the innermost `timeout`, ms
+    deadline: i64           // of the `timeout`s around the fiber, ms; NEVER outside one
+    pending: i64            // ms of a `timeout` that has not waited yet, so its time has not started; NEVER: none
     expired: bool           // that deadline interrupted something
     cancelled: bool
     shields: i32            // > 0: neither interrupts
@@ -72,6 +75,7 @@ export class Fiber {
         self.done = false
         self.started = false
         self.deadline = NEVER
+        self.pending = NEVER
         self.expired = false
         self.cancelled = false
         self.shields = 0

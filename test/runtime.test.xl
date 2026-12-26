@@ -1,5 +1,5 @@
 // FiberContext semantics: run / runOne / runFor / poll / pollOne, stop and restart, timers, join, dispatch, recycling.
-from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
 from "../src/runtime" import FiberContext, Task, nowMs
 
 fn fifoAndYield(t: *T) {
@@ -168,6 +168,63 @@ fn thousandsOfLiveFibers(t: *T) {
     expectEq(t, wakes, 2000)
 }
 
+/// Computes for `ms` milliseconds without a wait.
+fn busy(ms: i64) {
+    local start := nowMs()
+    while nowMs() - start < ms { }
+}
+
+/// The loop reads the clock once a turn. A deadline set after a fiber ran for long must not count from a reading before that.
+fn noDeadlineIsEarly(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        ctx.sleepFor(1)                                                 // the loop has a reading now
+        busy(60)
+        local start := nowMs()
+        expectTrue(t, ctx.sleepFor(40))
+        expectTrue(t, nowMs() - start >= 40)
+
+        busy(60)
+        start = nowMs()
+        expectTrue(t, ctx.timeout(40, || { expectTrue(t, ctx.sleepFor(20)) }))
+        expectFalse(t, ctx.timeout(40, || { expectFalse(t, ctx.sleepFor(1000)) }))
+        expectTrue(t, nowMs() - start >= 60)
+
+        start = nowMs()
+        expectTrue(t, ctx.timeout(50, || {                             // the time starts at the first wait
+            busy(60)
+            expectTrue(t, ctx.sleepFor(5))
+        }))
+        expectTrue(t, nowMs() - start >= 65)
+    })
+    ctx.run()
+}
+
+/// Timeouts that have not waited yet start together, and each one that is over is told.
+fn nestedTimeouts(t: *T) {
+    local ctx := FiberContext()
+    ctx.spawn(|| {
+        local start := nowMs()
+        expectFalse(t, ctx.timeout(30, || {                            // the outer one ends first
+            expectFalse(t, ctx.timeout(1000, || { expectFalse(t, ctx.sleepFor(2000)) }))
+            expectFalse(t, ctx.sleepFor(2000))
+        }))
+        expectTrue(t, nowMs() - start >= 30 && nowMs() - start < 500)
+
+        expectTrue(t, ctx.timeout(1000, || {                           // the inner one ends first
+            expectFalse(t, ctx.timeout(20, || { expectFalse(t, ctx.sleepFor(2000)) }))
+            expectTrue(t, ctx.sleepFor(5))
+        }))
+        expectFalse(t, ctx.timeout(20, || {                            // the outer one is over when the inner starts
+            expectFalse(t, ctx.sleepFor(2000))
+            expectFalse(t, ctx.timeout(1000, || { expectFalse(t, ctx.sleepFor(5)) }))
+        }))
+        expectFalse(t, ctx.timeout(0, || { expectFalse(t, ctx.sleepFor(5)) }))
+        expectTrue(t, ctx.timeout(0, || { }))                          // nothing waits: nothing is over
+    })
+    ctx.run()
+}
+
 @entry fn main() -> i32 {
     local s: Suite
     suiteInit(&s)
@@ -180,5 +237,7 @@ fn thousandsOfLiveFibers(t: *T) {
     test(&s, "dispatch runs inline inside a fiber", dispatchRunsInlineInsideFibers)
     test(&s, "finished fibers are recycled", finishedFibersAreRecycled)
     test(&s, "2000 live fibers", thousandsOfLiveFibers)
+    test(&s, "no deadline fires early after a long run", noDeadlineIsEarly)
+    test(&s, "nested timeouts", nestedTimeouts)
     return suiteRun(&s)
 }

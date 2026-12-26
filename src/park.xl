@@ -21,13 +21,14 @@ export enum Woke {
 /// What the runtime keeps of a parked connection, besides the closure of its owner.
 export class Parked {
     fd: i32
-    wakeAt: i64                     // key in the timer heap, ms
+    wakeAt: i64                     // key in the timer heap, ms; 0 until the loop has read the clock
+    after: i64                      // the deadline as a time from that reading
     heapAt: usize
     prev: *Parked
     next: *Parked
     slot: **Parked                  // the connection's pointer to this record, cleared when the owner is told
     conn: *void
-    look: fn(*void) -> Option<Woke> // what the connection has to tell now, without waiting; None: nothing
+    look: fn(*void, bool) -> Option<Woke>   // what the connection has to tell without waiting; None: nothing
     start: fn(*Parked, Woke)        // starts the fiber that takes over from the registration
     listening: bool                 // registered with the context
     armed: bool                     // the poller still watches `fd`
@@ -58,7 +59,7 @@ export class Parking {
         p.next = self.head
         if self.head != nil { self.head.prev = p }
         self.head = p
-        self.timers.push(p)
+        if p.wakeAt != 0 { self.timers.push(p) }     // else the loop fixes it first
         p.listening = true
     }
 

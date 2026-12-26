@@ -29,6 +29,10 @@ function can suspend.
 `ctx.timeout(ms, f)` does the same to the waits inside `f`, and timeouts nest. An interrupted wait says so in its result:
 `false`, `None` or an error code. `ctx.shield(f)` puts both off for cleanup that has to wait.
 
+The time of a `timeout` counts from the first wait inside `f` (a nested `timeout` starts the outer one at once), so work that
+does not wait costs no reading of the clock and is not measured. After a read that got less than asked for, a `TcpStream`
+waits for readiness before it reads again.
+
 ## Install
 
 ```sh

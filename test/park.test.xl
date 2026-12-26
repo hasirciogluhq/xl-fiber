@@ -247,6 +247,55 @@ fn shutdownWakesReader(t: *T) {
     expectEq(t, ctx.pending() as i64, 0)
 }
 
+/// Data and the end of the stream together, there before the parking and coming after it, after a short read; and a deadline
+/// that is set by a fiber that had computed for long is not early.
+fn dataAndEnd(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        for round in 0..2 {
+            local client := new TcpStream(&ctx, -1)
+            local k := accepted(&ctx, &l, client)
+            client.write("a")
+            local got := String()
+            expectEq(t, k.conn.read(&got, 10).unwrap() as i64, 1)
+            if round == 0 {
+                client.write("b")
+                client.close()
+                ctx.sleepFor(20)
+                keep(k, 500)
+            } else {
+                keep(k, 500)
+                client.write("b")
+                client.close()
+            }
+            ctx.sleepFor(20)
+            expectTold(t, k, 1)
+            expectEq(t, k.conn.read(&got, 10).unwrap() as i64, 1)
+            expectEq(t, k.conn.read(&got, 10).unwrap() as i64, 0)
+            k.told = 0
+            keep(k, 500)                                                // the end alone
+            ctx.sleepFor(20)
+            expectTold(t, k, 2)
+            delete k
+            delete client
+        }
+        local client := new TcpStream(&ctx, -1)
+        local k := accepted(&ctx, &l, client)
+        local start := nowMs()
+        while nowMs() - start < 60 { }
+        start = nowMs()
+        keep(k, 40)
+        while k.told == 0 { ctx.sleepFor(1) }
+        expectTrue(t, nowMs() - start >= 40)
+        expectTold(t, k, 3)
+        delete k
+        delete client
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
 define PER_THREAD = 120
 define THREADS = 3
 
@@ -312,6 +361,7 @@ fn races(t: *T) {
     test(&s, "run waits for parked connections", runWaits)
     test(&s, "park again after each request", keepAlive)
     test(&s, "shutdownRead ends a waiting read", shutdownWakesReader)
+    test(&s, "data and the end of the stream together", dataAndEnd)
     test(&s, "races of data, deadline, close and stop", races)
     return suiteRun(&s)
 }

@@ -129,8 +129,12 @@ export class TcpStream {
     sock: Socket
     ahead: String           // received, from `taken` on not yet handed out
     taken: usize
+    drained: bool           // the last read took less than asked for: most likely nothing is left in the socket
 
-    fn init(self, ctx: *FiberContext, fd: i32) { self.sock = Socket(ctx, fd) }
+    fn init(self, ctx: *FiberContext, fd: i32) {
+        self.sock = Socket(ctx, fd)
+        self.drained = false
+    }
 
     /// Appends at least one and at most `max` bytes to `out`. How many; 0 at the end of the stream.
     fn read(self, out: *String, max: usize) -> Result<usize, i32> {
@@ -281,6 +285,13 @@ export class TcpStream {
             self.taken = 0
         }
         self.ahead.reserve(self.ahead.length() + CHUNK)
+        // After a short read, a read now would most likely find nothing, so the wait comes first, as in tokio. Watching the
+        // descriptor reports what came meanwhile, the end of the stream too.
+        local cut: i32 = 0
+        if self.drained && self.sock.fd >= 0 && !self.sock.readShut && self.sock.ctx.mayWaitFirst() {
+            cut = self.sock.await(false)
+            if cut == ERR_CLOSED { return cut }
+        }
         while true {
             if self.sock.fd < 0 { return ERR_CLOSED }
             if self.sock.readShut { return 0 }
@@ -288,9 +299,12 @@ export class TcpStream {
             if r >= 0 {
                 self.ahead.len += r as usize
                 self.ahead.ptr[self.ahead.len] = 0
+                self.drained = r > 0 && r < CHUNK
                 return r as i32
             }
             if !sysWouldBlock(r as i64) { return r as i32 }
+            // A wait that a timeout or a cancel ended still takes what is there, as a read without a wait would.
+            if cut != 0 { return cut }
             local w := self.sock.await(false)
             if w != 0 { return w }
         }
@@ -309,18 +323,22 @@ impl TcpStream {
     }
 }
 
-/// What a parked TCP connection has to tell. When nothing, its receive buffer is given back for the time of the wait.
-fn lookAtTcp(p: *void) -> Option<Woke> {
+/// What a parked TCP connection has to tell. When nothing, its receive buffer is given back for the time of the wait. At the
+/// parking the socket is not read: watching it reports what is there already, the end of the stream too.
+fn lookAtTcp(p: *void, woke: bool) -> Option<Woke> {
     local s := p as *TcpStream
-    switch s.peerState() {
-        case PeerState.Data { return Option.Some(Woke.Ready) }
-        case PeerState.Closed { return Option.Some(Woke.Closed) }
-        case PeerState.Quiet {
-            s.ahead = String()
-            s.taken = 0
-            return Option.None
+    if !s.isOpen() || s.sock.readShut { return Option.Some(s.buffered() > 0 ? Woke.Ready : Woke.Closed) }
+    if s.buffered() > 0 { return Option.Some(Woke.Ready) }
+    if woke {
+        switch s.peerState() {
+            case PeerState.Data { return Option.Some(Woke.Ready) }
+            case PeerState.Closed { return Option.Some(Woke.Closed) }
+            case PeerState.Quiet { }
         }
     }
+    s.ahead = String()
+    s.taken = 0
+    return Option.None
 }
 
 /// Accepts TCP connections.
@@ -858,19 +876,22 @@ impl TlsStream {
 }
 
 /// What a parked TLS connection has to tell. When nothing, its receive buffers are given back for the time of the wait.
-fn lookAtTls(p: *void) -> Option<Woke> {
+fn lookAtTls(p: *void, woke: bool) -> Option<Woke> {
     local s := p as *TlsStream
-    switch s.peerState() {
-        case PeerState.Data { return Option.Some(Woke.Ready) }
-        case PeerState.Closed { return Option.Some(Woke.Closed) }
-        case PeerState.Quiet {
-            s.ahead = String()
-            s.taken = 0
-            s.link.inbox = String()
-            s.link.served = 0
-            return Option.None
+    local l := s.link
+    // At the parking the socket is read only when bytes are held already, to see whether they are data.
+    if woke || !s.isOpen() || l.ended || l.tcp.sock.readShut || s.buffered() > 0 || l.tls.plainLen > 0 || l.held() > 0 {
+        switch s.peerState() {
+            case PeerState.Data { return Option.Some(Woke.Ready) }
+            case PeerState.Closed { return Option.Some(Woke.Closed) }
+            case PeerState.Quiet { }
         }
     }
+    s.ahead = String()
+    s.taken = 0
+    l.inbox = String()
+    l.served = 0
+    return Option.None
 }
 
 /// The code of a handshake that ended with the TLS result `r`; 0 when it succeeded.
