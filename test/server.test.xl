@@ -1,0 +1,166 @@
+// Servers on fibers: one thread, several threads that share a port, silent clients and shutdown. The protocol is one line each way.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, format
+from "../src/runtime" import FiberContext, nowMs
+from "../src/fiber" import ERR_CLOSED
+from "../src/net" import TcpStream, TcpListener, listenTcp, connectTcp
+from "../src/group" import TaskGroup
+from "../src/multi" import Runtime
+
+/// Answers each line with the same line, `slow` after 20 ms. It hangs up after `quietMs` without a line.
+fn converse(ctx: *FiberContext, c: *TcpStream, quietMs: i64) {
+    while true {
+        local line := String()
+        local got := false
+        ctx.timeout(quietMs, || {
+            local r := c.readLine(1000)
+            if r.isErr() { return }
+            local next := r.unwrap()
+            if next.isNone() { return }
+            line = next.unwrap()
+            got = true
+        })
+        if !got { return }
+        if line.equals("slow") { ctx.sleepFor(20) }
+        line.push(b'\n')
+        if c.write(&line).isErr() { return }
+    }
+}
+
+/// A fiber for each connection, until the listener is closed (the open connections are finished then) or the task is interrupted
+/// (they are ended then). The code says which.
+fn serve(ctx: *FiberContext, l: *TcpListener, quietMs: i64) -> i32 {
+    local group := TaskGroup(ctx)
+    while true {
+        local got := l.accept()
+        if got.isErr() {
+            local why := got.unwrapErr()
+            if why == ERR_CLOSED { group.wait() }
+            return why
+        }
+        local c := new TcpStream(ctx, -1)
+        *c = got.unwrap()
+        local task := group.spawn(move || {
+            converse(ctx, c, quietMs)
+            delete c
+        })
+        task.fiber.always = true            // cancelled before its start, it still has to delete the connection
+    }
+    return ERR_CLOSED
+}
+
+fn ask(c: *TcpStream, line: String) -> String {
+    local text := line.clone()
+    text.push(b'\n')
+    if c.write(&text).isErr() { return String("error") }
+    local r := c.readLine(1000)
+    if r.isErr() { return String("error") }
+    local back := r.unwrap()
+    return back.isNone() ? String("closed") : back.unwrap()
+}
+
+fn manySlowRequests(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local (good, left, code) = (0, 50, 0)
+    local start := nowMs()
+    ctx.spawn(|| { code = serve(&ctx, &l, 60000) })
+    local (rt, port, ok, open, li) = (&ctx, l.port(), &good, &left, &l)
+    for i in 0..50 {
+        ctx.spawn(move || {
+            {
+                local c := connectTcp(rt, String("127.0.0.1"), port).unwrap()
+                local id := format("n{}", i)
+                if ask(&c, String("slow")).equals("slow") { *ok += 1 }
+                if ask(&c, id.clone()).equals(id.asStr()) { *ok += 1 }      // the connection is kept
+            }
+            *open -= 1
+            if *open == 0 { li.close() }
+        })
+    }
+    ctx.run()
+    expectEq(t, good as i64, 100)
+    expectEq(t, code as i64, ERR_CLOSED)
+    expectTrue(t, nowMs() - start < 800)                 // one after another would take a second
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn silentClients(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local ended := false
+    local task := ctx.spawn(|| { serve(&ctx, &l, 15) })
+    ctx.spawn(|| {
+        local c := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        c.write(String("half a li"))
+        local rest := String()
+        ended = c.readAll(&rest).isOk()                  // the server hangs up
+        local idle := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        ctx.yieldNow()
+        task.cancel()                                    // with a connection open
+        expectTrue(t, task.join())
+    })
+    local start := nowMs()
+    ctx.run()
+    expectTrue(t, ended)
+    expectTrue(t, nowMs() - start < 2000)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn closing(t: *T) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local (code, last) = (0, String())
+    ctx.spawn(|| { code = serve(&ctx, &l, 100) })
+    ctx.spawn(|| {
+        local c := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        last = ask(&c, String("slow"))
+    })
+    ctx.spawn(|| {
+        ctx.sleepFor(5)                                  // the slow line is under way by now
+        l.close()
+    })
+    ctx.run()
+    expectEqStr(t, last.asStr(), "slow")
+    expectEq(t, code as i64, ERR_CLOSED)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+fn severalThreads(t: *T) {
+    local good: i64 = 0
+    local clients := FiberContext()
+    local l := listenTcp(&clients, String("127.0.0.1"), 0).unwrap()
+    {
+        local rt := Runtime(3)
+        local li := &l
+        for i in 0 as usize..3 {
+            rt.spawnOn(i, move |ctx: *FiberContext| {
+                local mine := li.share(ctx)
+                serve(ctx, &mine, 60000)
+            })
+        }
+        local (cx, port, ok) = (&clients, l.port(), &good)
+        for i in 0..30 {
+            clients.spawn(move || {
+                local c := connectTcp(cx, String("127.0.0.1"), port).unwrap()
+                for k in 0..20 {
+                    local text := format("n{}", i * 100 + k)
+                    if ask(&c, text.clone()).equals(text.asStr()) { *ok += 1 }
+                }
+            })
+        }
+        clients.run()
+        rt.shutdown()
+    }
+    expectEq(t, good, 600)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "50 clients of a slow server on one thread", manySlowRequests)
+    test(&s, "silent clients are cut, cancel ends the server", silentClients)
+    test(&s, "a close ends accepting and lets the work under way finish", closing)
+    test(&s, "three threads accept from one port", severalThreads)
+    return suiteRun(&s)
+}

@@ -1,0 +1,102 @@
+// Loopback throughput of TcpStream and TlsStream, and TLS handshakes per second, on one FiberContext.
+// Run from the package root: xl build -O2 bench/throughput.xl -o /tmp/throughput && /tmp/throughput
+from "std" import String, println, format
+from "std/os/process" import id, Command
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
+from "../src/runtime" import FiberContext, nowMs
+from "../src/net" import listenTcp, connectTcp, listenTls, connectTls
+
+define CHUNK = 65536
+define TCP_CHUNKS = 16384           // 1 GiB
+define TLS_CHUNKS = 1024            // 64 MiB
+define HANDSHAKES = 100
+
+fn makeCert(dir: *String) -> bool {
+    local c := Command(String("sh"))
+    c.arg(String("-c"))
+    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("sh"))
+    c.arg(dir.clone())
+    if c.start().isSome() { return false }
+    return c.wait().success
+}
+
+fn rate(bytes: i64, ms: i64) -> i64 { return bytes / 1048576 * 1000 / (ms > 0 ? ms : 1) }
+
+fn tcp() {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local ms: i64 = 0
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        local block := String(CHUNK as usize, b'x')
+        for i in 0..TCP_CHUNKS { s.write(&block) }
+    })
+    ctx.spawn(|| {
+        local c := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        local got := String()
+        local start := nowMs()
+        for i in 0..TCP_CHUNKS {
+            got.clear()
+            c.readExact(&got, CHUNK).unwrap()
+        }
+        ms = nowMs() - start
+    })
+    ctx.run()
+    println("tcp {} MiB/s", rate(TCP_CHUNKS as i64 * CHUNK, ms))
+}
+
+fn tls(dir: *String) {
+    local ctx := FiberContext()
+    local l := listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir)).unwrap()
+    local (ms, shakes, request) = (0 as i64, 0 as i64, 0 as i64)
+    ctx.spawn(|| {
+        {
+            local s := l.accept().unwrap()
+            local block := String(CHUNK as usize, b'x')
+            for i in 0..TLS_CHUNKS { s.write(&block) }
+        }
+        for i in 0..HANDSHAKES { local s := l.accept().unwrap() }
+        for i in 0..HANDSHAKES {
+            local s := l.accept().unwrap()
+            local line := s.readLine(100).unwrap()
+            s.write(String("pong\n"))
+        }
+    })
+    ctx.spawn(|| {
+        {
+            local c := connectTls(&ctx, String("localhost"), l.port()).unwrap()
+            local got := String()
+            local start := nowMs()
+            for i in 0..TLS_CHUNKS {
+                got.clear()
+                c.readExact(&got, CHUNK).unwrap()
+            }
+            ms = nowMs() - start
+        }
+        local begin := nowMs()
+        for i in 0..HANDSHAKES { local c := connectTls(&ctx, String("localhost"), l.port()).unwrap() }
+        shakes = nowMs() - begin
+        // Connect, send a line, read the answer: what a client waits for before the first response.
+        local first := nowMs()
+        for i in 0..HANDSHAKES {
+            local c := connectTls(&ctx, String("localhost"), l.port()).unwrap()
+            c.write(String("ping\n"))
+            local line := c.readLine(100).unwrap()
+        }
+        request = nowMs() - first
+    })
+    ctx.run()
+    println("tls {} MiB/s", rate(TLS_CHUNKS as i64 * CHUNK, ms))
+    println("tls {} handshakes/s", HANDSHAKES as i64 * 1000 / (shakes > 0 ? shakes : 1))
+    println("tls {} us from connect to the first answer", request * 1000 / HANDSHAKES)
+}
+
+@entry fn main() -> i32 {
+    local dir := format(".xlang/bench-{}", id())
+    if !makeCert(&dir) { return 1 }
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    tcp()
+    tls(&dir)
+    return 0
+}

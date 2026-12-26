@@ -1,22 +1,48 @@
 // TLS on fibers: a client and a server on the loopback interface. Each test makes its own certificate with openssl.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
-from "std" import String, format
+from "std" import String, Vec, Result, format
 from "std/os/process" import id, Command
-from "std/tls/truststore" import trustSetBundle
-from "../src/runtime" import FiberContext
-from "../src/net" import connectTls, listenTls, TlsListener, ERR_CERT
-from "../src/fiber" import ERR_TIMED_OUT
+from "std/sys" import sysWrite
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
+from "../src/runtime" import FiberContext, nowMs
+from "../src/net" import TcpStream, TlsStream, TlsListener, connectTcp, connectTls, listenTcp, listenTls
+from "../src/net" import ERR_CERT, ERR_TLS, ERR_END, ERR_TOO_LONG, ERR_TRUNCATED
+from "../src/fiber" import ERR_CLOSED, ERR_CANCELLED, ERR_TIMED_OUT
+from "../src/group" import TaskGroup
+from "../src/multi" import Runtime
 
-/// A self-signed certificate for `localhost` in `dir`, as `dir/cert.pem` and `dir/key.pem`. False when openssl fails. `dir` is relative:
+/// A self-signed certificate for `name` in `dir`, as `dir/cert.pem` and `dir/key.pem`. False when openssl fails. `dir` is relative:
 /// the /tmp of Git Bash is another directory than that of a Windows program. MSYS_NO_PATHCONV keeps it from taking /CN for a path.
-fn makeCert(dir: *String) -> bool {
+fn makeCert(dir: *String, name: str) -> bool {
     local c := Command(String("sh"))
     c.arg(String("-c"))
-    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj \"/CN=$2\" -addext \"subjectAltName=DNS:$2\" -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
     c.arg(String("sh"))
     c.arg(dir.clone())
+    c.arg(String(name))
     if c.start().isSome() { return false }
     return c.wait().success
+}
+
+/// A new certificate for `name` in a directory of the test `of`.
+fn certificate(t: *T, of: str, name: str) -> String {
+    local dir := format(".xlang/tls-{}-{}", id(), of)
+    expectTrue(t, makeCert(&dir, name))
+    return dir
+}
+
+/// `certificate` for `localhost` that the clients of this process trust.
+fn trusted(t: *T, of: str) -> String {
+    local dir := certificate(t, of, "localhost")
+    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    return dir
+}
+
+fn protocols(first: str, second: str) -> Vec<String> {
+    local out := Vec<String>()
+    if first.len > 0 { out.push(String(first)) }
+    if second.len > 0 { out.push(String(second)) }
+    return out
 }
 
 /// A TLS server on a free loopback port, with the certificate of `dir`.
@@ -24,31 +50,57 @@ fn serverIn(ctx: *FiberContext, dir: *String) -> TlsListener {
     return listenTls(ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir)).unwrap()
 }
 
+fn dial(ctx: *FiberContext, port: u16) -> TlsStream { return connectTls(ctx, String("localhost"), port).unwrap() }
+
+fn code(r: Result<usize, i32>) -> i64 { return r.isErr() ? r.unwrapErr() as i64 : 0 }
+
+/// Sends bytes on the TCP connection below `s`, past its TLS layer.
+fn inject(s: *TlsStream, bytes: str) { s.link.tcp.write(String(bytes)) }
+
+/// The header of an application data record of 100 bytes, and 4 of them.
+define HALF_RECORD = "\x17\x03\x03\x00\x64abcd"
+
+/// A record that no key of the connection made.
+define FORGED_RECORD = "\x17\x03\x03\x00\x200123456789abcdef0123456789abcdef"
+
 /// The client refuses a certificate that no trusted root signed.
 fn untrusted(t: *T) {
-    local dir := format(".xlang/tls-{}-untrusted", id())
-    expectTrue(t, makeCert(&dir))
+    local dir := certificate(t, "untrusted", "localhost")
     local ctx := FiberContext()
     local l := serverIn(&ctx, &dir)
-    local (rt, port) = (&ctx, l.port())
     ctx.spawn(|| {
         expectTrue(t, l.accept().isErr())
     })
     ctx.spawn(|| {
-        expectEq(t, connectTls(rt, String("localhost"), port).unwrapErr() as i64, ERR_CERT as i64)
+        expectEq(t, connectTls(&ctx, String("localhost"), l.port()).unwrapErr() as i64, ERR_CERT as i64)
     })
     ctx.run()
     expectEq(t, ctx.pending() as i64, 0)
 }
 
-/// Round trip, and 300 KB sent by the client, over a certificate the test trusts.
+/// Trusted, but for another name, and for no address.
+fn wrongName(t: *T) {
+    local other := certificate(t, "other", "other.test")
+    trustSetBundle(format("{}/cert.pem", &other).cstr())
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &other)
+    ctx.spawn(|| {
+        expectTrue(t, l.accept().isErr())
+        expectTrue(t, l.accept().isErr())
+    })
+    ctx.spawn(|| {
+        expectEq(t, connectTls(&ctx, String("localhost"), l.port()).unwrapErr() as i64, ERR_CERT as i64)
+        expectEq(t, connectTls(&ctx, String("127.0.0.1"), l.port()).unwrapErr() as i64, ERR_CERT as i64)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Round trip, and 300 KB sent by the client; the close of the client is a clean end.
 fn roundTrip(t: *T) {
-    local dir := format(".xlang/tls-{}-trusted", id())
-    expectTrue(t, makeCert(&dir))
-    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+    local dir := trusted(t, "trip")
     local ctx := FiberContext()
     local l := serverIn(&ctx, &dir)
-    local (rt, port) = (&ctx, l.port())
     ctx.spawn(|| {
         local s := l.accept().unwrap()
         local line := String()
@@ -58,72 +110,594 @@ fn roundTrip(t: *T) {
         expectEq(t, s.readExact(&big, 300000).unwrap() as i64, 300000)
         expectEq(t, big.length() as i64, 300000)
         expectEq(t, s.write(String("pong\n")).unwrap() as i64, 5)
+        expectEq(t, s.read(&big, 10).unwrap() as i64, 0)
+        expectEq(t, s.read(&big, 10).unwrap() as i64, 0)                     // and again
+        expectTrue(t, s.readLine(80).unwrap().isNone())
     })
     ctx.spawn(|| {
-        local c := connectTls(rt, String("localhost"), port).unwrap()
+        local c := dial(&ctx, l.port())
         expectTrue(t, c.peer().isSome())
+        expectEqStr(t, c.protocol().asStr(), "")
         c.write(String("ping"))
         local blob := String(300000 as usize, b'x')
         c.write(&blob)
         expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "pong")
         c.close()
         expectFalse(t, c.isOpen())
+        expectEq(t, code(c.write(String("x"))), ERR_CLOSED)
+        expectEq(t, code(c.read(&blob, 1)), ERR_CLOSED)
     })
     ctx.run()
     expectEq(t, ctx.pending() as i64, 0)
 }
 
-/// The certificate is for `localhost`, so a connection to the address 127.0.0.1 is refused.
-fn wrongName(t: *T) {
-    local dir := format(".xlang/tls-{}-name", id())
-    expectTrue(t, makeCert(&dir))
-    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+/// One connection with the ALPN lists of both sides: the protocol both report, or "refused".
+fn negotiate(dir: *String, offered: Vec<String>, spoken: Vec<String>) -> String {
     local ctx := FiberContext()
-    local l := serverIn(&ctx, &dir)
-    local (rt, port) = (&ctx, l.port())
+    local l := listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", dir), format("{}/key.pem", dir), spoken).unwrap()
+    local (server, client) = (String("refused"), String("refused"))
     ctx.spawn(|| {
-        expectTrue(t, l.accept().isErr())
+        local got := l.accept()
+        if got.isOk() { server = got.unwrap().protocol() }
     })
     ctx.spawn(|| {
-        expectEq(t, connectTls(rt, String("127.0.0.1"), port).unwrapErr() as i64, ERR_CERT as i64)
+        local got := connectTls(&ctx, String("localhost"), l.port(), offered.clone())
+        if got.isOk() { client = got.unwrap().protocol() }
     })
     ctx.run()
-    expectEq(t, ctx.pending() as i64, 0)
+    return format("{}/{}", &client, &server)
 }
 
-/// A wait for the next data that a timeout ends leaves the connection usable: the data comes later and is read.
-fn idleTimeout(t: *T) {
-    local dir := format(".xlang/tls-{}-idle", id())
-    expectTrue(t, makeCert(&dir))
-    trustSetBundle(format("{}/cert.pem", &dir).cstr())
+fn alpn(t: *T) {
+    local dir := trusted(t, "alpn")
+    expectEqStr(t, negotiate(&dir, protocols("h2", "http/1.1"), protocols("h2", "http/1.1")).asStr(), "h2/h2")
+    expectEqStr(t, negotiate(&dir, protocols("http/1.1", ""), protocols("h2", "http/1.1")).asStr(), "http/1.1/http/1.1")
+    expectEqStr(t, negotiate(&dir, protocols("", ""), protocols("h2", "")).asStr(), "/")
+    expectEqStr(t, negotiate(&dir, protocols("h2", ""), protocols("", "")).asStr(), "/")
+    expectEqStr(t, negotiate(&dir, protocols("spdy", ""), protocols("h2", "")).asStr(), "refused/refused")
+}
+
+/// A wait for the next data that a timeout or a cancel ends leaves the connection usable: the data comes later and is read.
+fn idleInterrupted(t: *T) {
+    local dir := trusted(t, "idle")
     local ctx := FiberContext()
     local l := serverIn(&ctx, &dir)
-    local (rt, port) = (&ctx, l.port())
     ctx.spawn(|| {
         local s := l.accept().unwrap()
-        rt.sleepFor(60)
+        ctx.sleepFor(100)
         s.write(String("late\n"))
+        local line := String()
+        expectEq(t, s.readExact(&line, 2).unwrap() as i64, 2)
     })
     ctx.spawn(|| {
-        local c := connectTls(rt, String("localhost"), port).unwrap()
-        local early := rt.timeout(20, || {
+        local c := dial(&ctx, l.port())
+        local early := ctx.timeout(20, || {
             local r := c.readLine(80)
-            expectTrue(t, r.isErr())
-            expectEq(t, r.isErr() ? r.unwrapErr() as i64 : 0, ERR_TIMED_OUT as i64)
+            expectEq(t, r.isErr() ? r.unwrapErr() as i64 : 0, ERR_TIMED_OUT)
         })
         expectFalse(t, early)
+        local seen: i64 = 0
+        local reader := ctx.spawn(|| {
+            local r := c.readLine(80)
+            seen = r.isErr() ? r.unwrapErr() as i64 : 0
+        })
+        ctx.yieldNow()
+        reader.cancel()
+        reader.join()
+        expectEq(t, seen, ERR_CANCELLED)
         expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "late")
+        c.write(String("ok"))
     })
     ctx.run()
     expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A close_notify before all that was asked for is `ERR_END`, and no truncation.
+fn closedEarly(t: *T) {
+    local dir := trusted(t, "early")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        s.write(String("abc"))
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        local got := String()
+        expectEq(t, code(c.readExact(&got, 10)), ERR_END)
+        expectEqStr(t, got.asStr(), "abc")
+        expectEq(t, c.read(&got, 10).unwrap() as i64, 0)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// What the client gets when the server sends `sent` and `raw` below the TLS layer, and closes without close_notify.
+fn cutOff(t: *T, dir: *String, sent: str, raw: str, use: fn(*T, *TlsStream)) {
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, dir)
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        s.write(String(sent))
+        if raw.len > 0 { inject(&s, raw) }
+        s.link.tcp.close()
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        use(t, &c)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A truncation attack (RFC 8446 section 6.1) must not look like the end of the stream, to any way of reading.
+fn truncated(t: *T) {
+    local dir := trusted(t, "cut")
+    cutOff(t, &dir, "abc", "", |t: *T, c: *TlsStream| {
+        local got := String()
+        expectEq(t, c.read(&got, 10).unwrap() as i64, 3)
+        expectEq(t, code(c.read(&got, 10)), ERR_TRUNCATED)
+        expectEq(t, code(c.read(&got, 10)), ERR_TRUNCATED)
+    })
+    cutOff(t, &dir, "abc", "", |t: *T, c: *TlsStream| {
+        local got := String()
+        expectEq(t, code(c.readExact(&got, 10)), ERR_TRUNCATED)
+        expectEqStr(t, got.asStr(), "abc")
+    })
+    cutOff(t, &dir, "abc", "", |t: *T, c: *TlsStream| {
+        local got := String()
+        expectEq(t, code(c.readAll(&got)), ERR_TRUNCATED)
+        expectEqStr(t, got.asStr(), "abc")
+    })
+    cutOff(t, &dir, "one\ntw", "", |t: *T, c: *TlsStream| {
+        expectEqStr(t, c.readLine(80).unwrap().unwrap().asStr(), "one")
+        local r := c.readLine(80)
+        expectEq(t, r.isErr() ? r.unwrapErr() as i64 : 0, ERR_TRUNCATED)
+    })
+    cutOff(t, &dir, "abc", HALF_RECORD, |t: *T, c: *TlsStream| {             // the cut inside a record
+        local got := String()
+        expectEq(t, code(c.readAll(&got)), ERR_TRUNCATED)
+        expectEqStr(t, got.asStr(), "abc")
+    })
+}
+
+/// Forged and plain bytes in the stream end it with `ERR_TLS`; a timeout inside a record does too, after its own code.
+fn brokenRecords(t: *T) {
+    local dir := trusted(t, "broken")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    ctx.spawn(|| {
+        local a := l.accept().unwrap()
+        inject(&a, FORGED_RECORD)
+        local b := l.accept().unwrap()
+        inject(&b, "HTTP/1.1 200 OK\r\n\r\n")
+        local c := l.accept().unwrap()
+        inject(&c, HALF_RECORD)
+        ctx.sleepFor(300)
+    })
+    ctx.spawn(|| {
+        local got := String()
+        for i in 0..2 {
+            local c := dial(&ctx, l.port())
+            expectEq(t, code(c.read(&got, 10)), ERR_TLS)
+            expectEq(t, code(c.read(&got, 10)), ERR_TLS)
+            expectEq(t, code(c.write(String("x"))), ERR_TLS)
+            expectFalse(t, c.isOpen())
+        }
+        local c := dial(&ctx, l.port())
+        ctx.sleepFor(100)                                            // the half record is here by now
+        expectFalse(t, ctx.timeout(20, || { expectEq(t, code(c.read(&got, 10)), ERR_TIMED_OUT) }))
+        expectEq(t, code(c.read(&got, 10)), ERR_TLS)
+        expectEq(t, got.length() as i64, 0)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A close by another fiber ends a read that waits inside a record.
+fn closedInsideRecord(t: *T) {
+    local dir := trusted(t, "shut")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        inject(&s, HALF_RECORD)
+        ctx.sleepFor(300)
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        ctx.sleepFor(100)                                            // the half record is here by now
+        ctx.spawn(|| {
+            ctx.sleepFor(10)
+            c.close()
+        })
+        local got := String()
+        expectEq(t, code(c.read(&got, 10)), ERR_CLOSED)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A peer that answers the ClientHello with `answer` and closes.
+fn refusedBy(t: *T, answer: str) {
+    local ctx := FiberContext()
+    local l := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        local hello := String()
+        s.read(&hello, 4096)
+        if answer.len > 0 { s.write(String(answer)) }
+    })
+    ctx.spawn(|| {
+        expectTrue(t, ctx.timeout(2000, || {
+            expectEq(t, connectTls(&ctx, String("localhost"), l.port()).unwrapErr() as i64, ERR_TLS)
+        }))
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// What a client sends instead of a handshake is refused.
+fn refusedClient(t: *T, dir: *String, sent: str) {
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, dir)
+    ctx.spawn(|| {
+        expectEq(t, l.accept().unwrapErr() as i64, ERR_TLS)
+    })
+    ctx.spawn(|| {
+        local c := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        if sent.len > 0 { c.write(String(sent)) }
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A handshake that the peer ends, with close_notify (RUSTSEC-2024-0336 looped on it), with nothing or with junk, fails at once.
+fn brokenHandshakes(t: *T) {
+    local dir := trusted(t, "shake")
+    refusedBy(t, "")
+    refusedBy(t, "\x15\x03\x03\x00\x02\x01\x00")                  // close_notify
+    refusedBy(t, "HTTP/1.1 400 Bad Request\r\n\r\n")
+    refusedClient(t, &dir, "")
+    refusedClient(t, &dir, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    refusedClient(t, &dir, "\x16\x03\x01\xff\xff")               // a record longer than TLS allows
+    refusedClient(t, &dir, "\x16\x03\x01\x00\x04\x01\xff\xff\xff") // a ClientHello of 16 MiB
+}
+
+/// A handshake that the peer leaves waiting ends by timeout or cancel, on both sides.
+fn stalledHandshakes(t: *T) {
+    local dir := trusted(t, "stall")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local mute := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local silent := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        expectFalse(t, ctx.timeout(20, || {
+            expectEq(t, connectTls(&ctx, String("localhost"), mute.port()).unwrapErr() as i64, ERR_TIMED_OUT)
+        }))
+        local seen: i64 = 0
+        local task := ctx.spawn(|| {
+            local r := connectTls(&ctx, String("localhost"), mute.port())
+            seen = r.isErr() ? r.unwrapErr() as i64 : 0
+        })
+        ctx.sleepFor(10)
+        task.cancel()
+        task.join()
+        expectEq(t, seen, ERR_CANCELLED)
+    })
+    ctx.spawn(|| {
+        expectFalse(t, ctx.timeout(20, || { expectEq(t, l.accept().unwrapErr() as i64, ERR_TIMED_OUT) }))
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// With `acceptTcp` and a fiber for each handshake, a silent client holds up nobody.
+fn silentClientHoldsUpNobody(t: *T) {
+    local dir := trusted(t, "silent")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local (cut, served) = (0 as i64, 0 as i64)
+    ctx.spawn(|| {
+        local group := TaskGroup(&ctx)
+        local (rt, server, lost, answered) = (&ctx, &l, &cut, &served)
+        for i in 0..2 {
+            local conn := new TcpStream(&ctx, -1)
+            *conn = l.acceptTcp().unwrap()
+            group.spawn(move || {
+                rt.timeout(500, || {
+                    local got := server.handshake(conn)
+                    if got.isErr() { *lost = got.unwrapErr() as i64 } else {
+                        got.unwrap().write(String("hi\n"))
+                        *answered = nowMs()
+                    }
+                })
+                delete conn
+            })
+        }
+        group.wait()
+    })
+    ctx.spawn(|| {
+        local silent := connectTcp(&ctx, String("127.0.0.1"), l.port()).unwrap()
+        ctx.sleepFor(5)
+        local start := nowMs()
+        local c := dial(&ctx, l.port())
+        expectEqStr(t, c.readLine(10).unwrap().unwrap().asStr(), "hi")
+        expectTrue(t, nowMs() - start < 400)
+        local rest := String()
+        silent.readAll(&rest)
+    })
+    ctx.run()
+    expectEq(t, cut, ERR_TIMED_OUT)
+    expectTrue(t, served > 0)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Plain bytes that were buffered before the handshake are not taken for TLS data (the STARTTLS injection, CVE-2011-0411).
+fn plainBytesBeforeHandshake(t: *T) {
+    local dir := trusted(t, "starttls")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local plain := listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local s := plain.accept().unwrap()
+        expectEqStr(t, s.readLine(80).unwrap().unwrap().asStr(), "STARTTLS")
+        expectTrue(t, s.buffered() > 0)
+        expectEq(t, l.handshake(&s).unwrapErr() as i64, ERR_TLS)
+        expectFalse(t, s.isOpen())
+    })
+    ctx.spawn(|| {
+        local c := connectTcp(&ctx, String("127.0.0.1"), plain.port()).unwrap()
+        c.write(String("STARTTLS\r\nRCPT TO:<x>\r\n"))
+        local rest := String()
+        c.readAll(&rest)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// `total` bytes of a pattern that shows loss and disorder.
+fn pattern(total: usize) -> String {
+    local s := String()
+    s.reserve(total)
+    for i in 0..total { s.push((i % 251) as u8) }
+    return s
+}
+
+/// Both directions at once, more than the socket buffers hold, one fiber reading and one writing on each side; `readLine` limits hold.
+fn largeTransfers(t: *T) {
+    local dir := trusted(t, "large")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local data := pattern(8000000)
+    local good: i64 = 0
+    local (ok, sent) = (&good, &data)
+    local exchange := |s: *TlsStream| {
+        local group := TaskGroup(&ctx)
+        group.spawn(move || { if s.write(sent).isOk() { *ok += 1 } })
+        group.spawn(move || {
+            local in := String()
+            if s.readExact(&in, sent.length()).isOk() && in.equals(sent.asStr()) { *ok += 1 }
+        })
+        group.wait()
+    }
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        exchange(&s)
+        s.write(&data)
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        exchange(&c)
+        expectEq(t, c.readLine(100).isErr() ? 1 : 0, 0)              // the first line of the pattern is 10 bytes
+        local r := c.readLine(100)
+        expectEq(t, r.isErr() ? r.unwrapErr() as i64 : 0, ERR_TOO_LONG)
+        local rest := String()
+        c.readAll(&rest)
+    })
+    ctx.run()
+    expectEq(t, good, 4)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A timeout on a `write` that waits for the peer breaks the stream; a close by another fiber ends it.
+fn writeInterrupted(t: *T) {
+    local dir := trusted(t, "write")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    ctx.spawn(|| {
+        local a := l.accept().unwrap()
+        local b := l.accept().unwrap()
+        ctx.sleepFor(400)                                            // reads neither of them
+    })
+    ctx.spawn(|| {
+        local data := pattern(16000000)
+        local c := dial(&ctx, l.port())
+        expectFalse(t, ctx.timeout(20, || { expectEq(t, code(c.write(&data)), ERR_TIMED_OUT) }))
+        expectEq(t, code(c.write(String("x"))), ERR_TLS)
+        c.close()
+        local d := dial(&ctx, l.port())
+        ctx.spawn(|| {
+            ctx.sleepFor(100)
+            d.close()
+        })
+        expectEq(t, code(d.write(&data)), ERR_CLOSED)
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// The reading side fails while a `write` waits: the alert does not cut in, and both calls report the failure.
+fn failureWhileWriting(t: *T) {
+    local dir := trusted(t, "both")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        ctx.sleepFor(100)                                            // the client's write waits by now
+        inject(&s, FORGED_RECORD)
+        ctx.sleepFor(20)
+        local rest := String()
+        s.link.tcp.readAll(&rest)
+    })
+    ctx.spawn(|| {
+        local data := pattern(16000000)
+        local c := dial(&ctx, l.port())
+        {
+            local group := TaskGroup(&ctx)
+            group.spawn(|| { expectEq(t, code(c.write(&data)), ERR_TLS) })
+            group.spawn(|| {
+                local got := String()
+                expectEq(t, code(c.read(&got, 10)), ERR_TLS)
+            })
+            group.wait()
+        }
+        c.close()
+    })
+    ctx.run()
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// What the TLS layer sends on its own must neither cut into the data of a waiting writer nor wait in the writer's place. The
+/// alert of a failed read finds a socket full only by chance, so this drives the transport of a stream itself.
+fn alertsLeaveTheWriter(t: *T) {
+    local dir := trusted(t, "alert")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local done := false
+    ctx.spawn(|| {
+        local s := l.accept().unwrap()
+        ctx.sleepFor(200)                                            // reads nothing
+    })
+    ctx.spawn(|| {
+        local c := dial(&ctx, l.port())
+        local block := String(65536 as usize, b'x')
+        c.link.tcp.sock.writer = ctx.running()                       // as if another fiber waited to send
+        expectFalse(t, c.link.write(block.cstr(), 1))
+        c.link.tcp.sock.writer = nil
+        while sysWrite(c.link.tcp.sock.fd, block.cstr(), block.length()) > 0 { }
+        while sysWrite(c.link.tcp.sock.fd, block.cstr(), 1) > 0 { }
+        c.link.reading = ctx.running()                               // inside `tlsRead`: only an alert is sent from there
+        expectFalse(t, c.link.write(block.cstr(), block.length()))
+        expectTrue(t, c.link.writeFailure == 0 && c.link.tcp.sock.writer == nil)
+        c.link.reading = nil
+        done = true
+    })
+    ctx.run()
+    expectTrue(t, done)
+}
+
+/// Echoes one line of `c`.
+fn echo(c: *TlsStream) {
+    local line := c.readLine(100)
+    if line.isErr() { return }
+    local text := line.unwrap()
+    if text.isNone() { return }
+    local back := text.unwrap()
+    back.push(b'\n')
+    c.write(&back)
+}
+
+/// True when a new connection gets its line back.
+fn echoed(ctx: *FiberContext, port: u16, i: i32) -> bool {
+    local got := connectTls(ctx, String("localhost"), port)
+    if got.isErr() { return false }
+    local c := got.unwrap()
+    local text := format("client {}", i)
+    local line := text.clone()
+    line.push(b'\n')
+    c.write(&line)
+    local back := c.readLine(100)
+    return back.isOk() && back.unwrap().unwrap().equals(text.asStr())
+}
+
+fn manyFibers(t: *T) {
+    local dir := trusted(t, "many")
+    local ctx := FiberContext()
+    local l := serverIn(&ctx, &dir)
+    local good: i64 = 0
+    ctx.spawn(|| {
+        local group := TaskGroup(&ctx)
+        local server := &l
+        for i in 0..100 {
+            local conn := new TcpStream(&ctx, -1)
+            *conn = l.acceptTcp().unwrap()
+            group.spawn(move || {
+                local got := server.handshake(conn)
+                delete conn
+                if got.isOk() {
+                    local s := got.unwrap()
+                    echo(&s)
+                }
+            })
+        }
+        group.wait()
+    })
+    local (rt, port, ok) = (&ctx, l.port(), &good)
+    for i in 0..100 {
+        ctx.spawn(move || { if echoed(rt, port, i) { *ok += 1 } })
+    }
+    ctx.run()
+    expectEq(t, good, 100)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Three threads accept from one TCP port and run the handshakes with the certificate of one TlsListener.
+fn severalThreads(t: *T) {
+    local dir := trusted(t, "threads")
+    local clients := FiberContext()
+    local tls := serverIn(&clients, &dir)
+    local tcp := listenTcp(&clients, String("127.0.0.1"), 0).unwrap()
+    local good: i64 = 0
+    {
+        local rt := Runtime(3)
+        local (li, server) = (&tcp, &tls)
+        for i in 0 as usize..3 {
+            rt.spawnOn(i, move |ctx: *FiberContext| {
+                local mine := li.share(ctx)
+                while true {
+                    local got := mine.accept()
+                    if got.isErr() { break }
+                    local conn := got.unwrap()
+                    local shaken := server.handshake(&conn)
+                    if shaken.isOk() {
+                        local s := shaken.unwrap()
+                        echo(&s)
+                    }
+                }
+            })
+        }
+        local (cx, port, ok) = (&clients, tcp.port(), &good)
+        for i in 0..30 {
+            clients.spawn(move || { if echoed(cx, port, i) { *ok += 1 } })
+        }
+        clients.run()
+        rt.shutdown()
+    }
+    expectEq(t, good, 30)
 }
 
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
     test(&s, "an untrusted certificate is refused", untrusted)
-    test(&s, "round trip and 300 KB over TLS", roundTrip)
     test(&s, "a host name that the certificate lacks is refused", wrongName)
-    test(&s, "a timeout while waiting for data keeps the stream", idleTimeout)
+    test(&s, "round trip and 300 KB over TLS", roundTrip)
+    test(&s, "ALPN", alpn)
+    test(&s, "a timeout or cancel while waiting for data keeps the stream", idleInterrupted)
+    test(&s, "a close before all data came", closedEarly)
+    test(&s, "a stream cut without close_notify is an error", truncated)
+    test(&s, "forged, plain and half records break the stream", brokenRecords)
+    test(&s, "a close ends a read inside a record", closedInsideRecord)
+    test(&s, "a broken handshake fails", brokenHandshakes)
+    test(&s, "a stalled handshake ends by timeout or cancel", stalledHandshakes)
+    test(&s, "a silent client holds up nobody", silentClientHoldsUpNobody)
+    test(&s, "plain bytes read ahead are refused by the handshake", plainBytesBeforeHandshake)
+    test(&s, "large transfers in both directions", largeTransfers)
+    test(&s, "an interrupted write", writeInterrupted)
+    test(&s, "a failure of the reading side while writing", failureWhileWriting)
+    test(&s, "an alert leaves the writing side to the writer", alertsLeaveTheWriter)
+    test(&s, "100 connections at once", manyFibers)
+    test(&s, "three threads serve TLS from one port", severalThreads)
     return suiteRun(&s)
 }

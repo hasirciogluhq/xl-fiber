@@ -21,7 +21,6 @@ function can suspend.
 | `sync` | `Mutex`, `RwLock`, `Semaphore`, `Event`, `Notify`, `WaitGroup`, `Barrier`, `Interval` |
 | `net` | `TcpListener`, `TcpStream` (`readLine`, `readExact`, `readAll`, `write`), `TlsStream`, `TlsListener`, `UdpSocket`, `listenTcp`, `connectTcp` (Happy Eyeballs), `connectTls`, `listenTls`, `bindUdp` |
 | `unix` | `UnixListener`, `UnixStream` (the same reads and writes as `TcpStream`), `listenUnix`, `connectUnix`, `removeSocket`; Linux and macOS, `ERR_UNSUPPORTED` elsewhere |
-| `http` | `HttpServer`: the router of `std/http`, or one of your own, with a fiber for each connection |
 | `blocking` | `blocking(&ctx, f)` runs a call that blocks on a pool of OS threads |
 | `context`, `stack` | The context switch, in assembly for x86-64 (System V, Windows) and arm64, and pooled stacks with guard pages |
 
@@ -35,7 +34,7 @@ function can suspend.
 xl pkg install github.com/hasirciogluhq/xl-fiber
 ```
 
-It needs xl-std v1.13.0 or newer (`Connection.maxBody`).
+TLS comes from [xl-xls](https://github.com/hasirciogluhq/xl-xls), which is installed with it. There is no HTTP here.
 
 ## Example
 
@@ -59,13 +58,45 @@ from "github.com/hasirciogluhq/xl-fiber/channel" import Channel
 }
 ```
 
-More in `examples/`: `tour.xl` shows most pieces, `echo.xl` is a TCP server, `http.xl` an HTTP server on every CPU.
+More in `examples/`: `tour.xl` shows most pieces, `echo.xl` is a TCP server.
 
 Import modules such as `runtime` and `channel` directly. Because of a compiler bug, generic functions that take closures
 fail when they are reached through `index`.
 
 A closure made with `||` uses the variables of the function around it. When the fiber may outlive that function, or is
 started in a loop, use `move ||` and hand it pointers: `local rt := &ctx`.
+
+## TLS
+
+`connectTls` and `listenTls` give a `TlsStream`, which reads and writes like a `TcpStream`. A client always verifies the
+certificate chain and the host name against the trusted roots of xl-xls: those of the system, unless its `trustSetBundle`
+put others in their place.
+
+- **ALPN:** pass the protocols as the last argument of `connectTls` or `listenTls`; `stream.protocol()` is the one chosen.
+- **End of the stream:** a peer ends it with close_notify. A connection that closes without it gives `ERR_TRUNCATED`,
+  because the data may have been cut off.
+- **Servers:** call `listener.acceptTcp()` in the accept loop and `listener.handshake(&conn)` on a fiber of the
+  connection, inside `ctx.timeout`. `accept()` does both on the calling fiber, so a silent client holds up the others.
+- **Interruption:** a cancellation or timeout while a read waits for data keeps the stream. One that lands in a `write`,
+  or after the TLS layer has begun to read, breaks it (`ERR_TLS` from then on).
+
+```xl
+local server := &listener
+while true {
+    local got := listener.acceptTcp()
+    if got.isErr() { break }
+    local conn := new TcpStream(&ctx, -1)       // on the heap: the fiber outlives this loop round
+    *conn = got.unwrap()
+    ctx.spawn(move || {
+        local shaken := server.handshake(conn)  // inside ctx.timeout in a real server
+        delete conn
+        if shaken.isOk() {
+            local stream := shaken.unwrap()
+            stream.write(String("hello\n"))
+        }
+    })
+}
+```
 
 ## Development
 
@@ -89,9 +120,8 @@ Releases are made by [release-please](https://github.com/googleapis/release-plea
   and `stop` cross threads.
 - `connectTcp` follows RFC 8305 (Happy Eyeballs): a new attempt every 250 ms while one is pending. A timeout does not cut the DNS
   lookup short.
-- TLS on fibers (`connectTls`, `listenTls`) verifies the certificate chain and the host name against the system roots. A
-  cancellation or timeout that interrupts a TLS record breaks that stream (`ERR_TLS` from then on). A server's `accept` runs
-  the handshake on the calling fiber, so accept in a loop and spawn a fiber for each connection.
+- A TLS session ticket or key update counts as the TLS layer having begun to read: a timeout that lands right after one,
+  before the data, breaks the stream.
 - A fiber that computes for long without waiting holds up its context; call `yieldNow` or use `blocking`.
 - On Windows only sockets are watched; pipes are retried every millisecond.
 - Unix sockets are not on Windows, nor on CPUs other than x86-64 and arm64. `listenUnix` does not remove a socket file left by an

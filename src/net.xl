@@ -2,14 +2,16 @@
 // out of time, and reports failure as `Result.Err(code)`: a negative OS error, or one of the ERR_ codes (fiber.xl and below).
 //
 // One fiber may read and another one write the same connection at once. `close` from any fiber of the context ends their waits.
-from "std" import String, IpAddr, parseIp, dnsResolve, panic, TlsConn, TlsTransport, tlsClientOver, tlsRead, tlsWrite, tlsClose
-from "std" import TLS_OK, TLS_1_2, TLS_1_3, TlsCredentials, tlsLoadCredentials, tlsFreeCredentials, tlsServerOver
-from "std/tls" import TLS_ERR_CERT
+from "std" import String, IpAddr, parseIp, dnsResolve, panic
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsTransport, TlsClientConfig, TlsServerConfig, TlsCredentials, TLS_OK, TLS_ERR_CERT
+from "github.com/hasirciogluhq/xl-xls" import tlsClientOverWith, tlsServerOverWith, tlsRead, tlsWrite, tlsClose, tlsProtocol
+from "github.com/hasirciogluhq/xl-xls" import tlsLoadCredentials, tlsFreeCredentials
 from "std/collections/vec" import Vec
 from "std/collections/option" import Option
 from "std/collections/result" import Result
 from "std/sys" import sysTcpSocket, sysUdpSocket, sysListen, sysConnect, sysTcpAccept, sysLocalAddr, sysPeerAddr, sysRead, sysWrite
 from "std/sys" import sysClose, sysSetNonBlocking, sysWouldBlock, sysSocketError, sysShutdownWrite, sysBind, sysSendTo, sysRecvFrom
+from "std/sys" import sysSetNoDelay
 from "blocking" import blocking
 from "fiber" import Fiber, ERR_CLOSED, ERR_CANCELLED, ERR_TIMED_OUT
 from "runtime" import FiberContext
@@ -22,6 +24,7 @@ export define ERR_NOT_FOUND = -1000006      // the host name has no address
 export define ERR_ADDRESS = -1000007        // not an IP address
 export define ERR_TLS = -1000008            // the TLS layer failed; a TLS stream that gets it is unusable from then on
 export define ERR_CERT = -1000009           // the server's certificate or host name is not trusted
+export define ERR_TRUNCATED = -1000011      // a TLS stream ended without close_notify: the data may have been cut off
 
 define CHUNK = 16384                        // bytes asked from the OS at once
 define DATAGRAM = 65535                     // the most a UDP datagram can hold
@@ -378,20 +381,30 @@ fn startAttempt(group: *TaskGroup, ctx: *FiberContext, ip: IpAddr, port: u16, ra
 }
 
 /// The TLS layer's transport and state. It lives on the heap, because the TLS layer keeps the address of its transport. Reads and
-/// writes suspend the fiber like the TCP ones; an interruption inside a record leaves `broken` set.
+/// writes suspend the fiber like the TCP ones. The TLS layer reports a failed read of its transport as the end of the stream, so why
+/// the transport failed is kept here, for each direction: one fiber may read while another one writes.
 class TlsLink {
     tcp: TcpStream
     tls: TlsConn
     broken: bool            // the TLS layer failed: nothing more can be read or sent
-    failure: i32            // why the transport failed, 0 when it did not
+    ended: bool             // the stream has ended, with or without close_notify
+    readFailure: i32        // why the transport failed, 0 when it did not
+    writeFailure: i32
+    reading: *Fiber         // the fiber inside `tlsRead`, which sends nothing but alerts
     closing: bool           // closing down: a send that would wait is not tried
 
     fn init(self, tcp: TcpStream) {
         self.tcp = tcp
         self.tls = TlsConn { }
         self.broken = false
-        self.failure = 0
+        self.ended = false
+        self.readFailure = 0
+        self.writeFailure = 0
+        self.reading = nil
         self.closing = false
+        // TLS sends whole records, and a handshake several in a row: Nagle's algorithm would hold the second one until the peer
+        // acknowledges the first, which it delays by some 40 ms.
+        sysSetNoDelay(self.tcp.sock.fd, true)
     }
 }
 
@@ -399,18 +412,18 @@ impl TlsTransport for TlsLink {
     fn read(self, buf: *u8, n: usize) -> isize {
         while true {
             if self.tcp.sock.fd < 0 {
-                self.failure = ERR_CLOSED
+                self.readFailure = ERR_CLOSED
                 return -1
             }
             local r := sysRead(self.tcp.sock.fd, buf, n)
             if r >= 0 { return r as isize }
             if !sysWouldBlock(r as i64) {
-                self.failure = r as i32
+                self.readFailure = r as i32
                 return -1
             }
             local w := self.tcp.sock.await(false)
             if w != 0 {
-                self.failure = w
+                self.readFailure = w
                 return -1
             }
         }
@@ -418,10 +431,13 @@ impl TlsTransport for TlsLink {
     }
 
     fn write(self, data: *u8, n: usize) -> bool {
+        // Nothing goes out on a broken stream. While another fiber waits to send, this is an alert or close_notify of a stream that
+        // is done, and it must not cut in.
+        if self.broken || self.tcp.sock.writer != nil { return false }
         local done: usize = 0
         while done < n {
             if self.tcp.sock.fd < 0 {
-                self.failure = ERR_CLOSED
+                self.writeFailure = ERR_CLOSED
                 return false
             }
             local r := sysWrite(self.tcp.sock.fd, &data[done], n - done)
@@ -430,13 +446,15 @@ impl TlsTransport for TlsLink {
                 continue
             }
             if !sysWouldBlock(r as i64) {
-                self.failure = r as i32
+                self.writeFailure = r as i32
                 return false
             }
             if self.closing || !self.tcp.sock.ctx.inFiber() { return false }
+            // An alert of the reading side is not waited for: the writing side of the stream belongs to the writer.
+            if self.reading != nil && self.reading == self.tcp.sock.ctx.running() { return false }
             local w := self.tcp.sock.await(true)
             if w != 0 {
-                self.failure = w
+                self.writeFailure = w
                 return false
             }
         }
@@ -444,10 +462,13 @@ impl TlsTransport for TlsLink {
     }
 }
 
-/// A TLS connection to a server: the TLS layer on a TcpStream. The certificate chain and the host name are always verified against
-/// the system roots (`std/tls`). Like TcpStream, `read`, `readExact`, `readLine`, `readAll` and `write` suspend only the fiber.
-/// A cancellation or timeout while the wait is for the next data or the next send leaves the stream usable. One that lands inside
-/// a TLS record breaks it: the calls then return `ERR_TLS`.
+/// A TLS connection: the TLS layer of xl-xls on a TcpStream. A client always verifies the certificate chain and the host name
+/// against the trusted roots of xl-xls (the system's, unless `trustSetBundle` of that package put others in their place). Like
+/// TcpStream, `read`, `readExact`, `readLine`, `readAll` and `write` suspend only the fiber, and one fiber may read while another
+/// one writes. The peer ends the stream with close_notify; a connection that closes without it gives `ERR_TRUNCATED`, after what
+/// had come. A cancellation or timeout while the wait is for the next data leaves the stream usable. One that lands after the TLS
+/// layer has begun to read (inside a record, or behind a message of the handshake that carries no data, such as a session ticket)
+/// or inside a `write` breaks it: the calls then return `ERR_TLS`.
 export class TlsStream {
     link: *TlsLink
     ahead: String           // decrypted, received and not yet handed out, from `taken` on
@@ -518,13 +539,16 @@ export class TlsStream {
 
     /// Sends all of `data`, suspending while the peer is slow to take it.
     fn write(self, data: *String) -> Result<usize, i32> {
-        if !self.isOpen() { return Result.Err(ERR_CLOSED) }
         local l := self.link
-        if l.broken { return Result.Err(ERR_TLS) }
-        l.failure = 0
-        if !tlsWrite(&l.tls, data.cstr(), data.length()) {
+        if l != nil && l.broken { return Result.Err(ERR_TLS) }
+        if !self.isOpen() { return Result.Err(ERR_CLOSED) }
+        // Before the TLS layer seals anything: its buffer still holds what the other fiber is sending.
+        if l.tcp.sock.writer != nil { panic("xl-fiber: two fibers wait for the same direction of a socket") }
+        l.writeFailure = 0
+        // `broken` afterwards: the reading side failed while this one was waiting, and its alert took the buffer.
+        if !tlsWrite(&l.tls, data.cstr(), data.length()) || l.broken {
             l.broken = true
-            return Result.Err(l.failure != 0 ? l.failure : ERR_TLS)
+            return Result.Err(l.writeFailure != 0 ? l.writeFailure : ERR_TLS)
         }
         return Result.Ok(data.length())
     }
@@ -547,6 +571,9 @@ export class TlsStream {
         if self.link == nil { return Option.None }
         return self.link.tcp.peer()
     }
+
+    /// The application protocol both sides agreed on (ALPN), such as "h2"; empty when there is none.
+    fn protocol(self) -> String { return self.link == nil ? String() : tlsProtocol(&self.link.tls) }
 
     fn buffered(self) -> usize { return self.ahead.length() - self.taken }
 
@@ -581,17 +608,24 @@ export class TlsStream {
             self.taken = 0
         }
         if l.broken { return ERR_TLS }
+        if l.ended { return l.tls.closedByPeer ? 0 : ERR_TRUNCATED }
         if l.tls.plainLen == 0 {
             // Waiting here first means an interruption leaves the TLS state alone: nothing has been read from the record layer.
             local w := l.tcp.sock.await(false)
             if w != 0 { return w }
         }
         self.ahead.reserve(self.ahead.length() + CHUNK)
-        l.failure = 0
+        l.readFailure = 0
+        l.reading = l.tcp.sock.ctx.running()
         local r := tlsRead(&l.tls, &self.ahead.ptr[self.ahead.len], CHUNK)
-        if r < 0 {
+        l.reading = nil
+        if r < 0 || l.readFailure != 0 {
             l.broken = true
-            return l.failure != 0 ? l.failure as i32 : ERR_TLS
+            return l.readFailure != 0 ? l.readFailure : ERR_TLS
+        }
+        if r == 0 {
+            l.ended = true
+            return l.tls.closedByPeer ? 0 : ERR_TRUNCATED
         }
         self.ahead.len += r as usize
         self.ahead.ptr[self.ahead.len] = 0
@@ -599,17 +633,33 @@ export class TlsStream {
     }
 }
 
+/// The code of a handshake that ended with the TLS result `r`; 0 when it succeeded.
+fn handshakeError(link: *TlsLink, r: i32) -> i32 {
+    if r == TLS_OK { return 0 }
+    // First: the alert about a refused certificate may itself fail to go out.
+    if r == TLS_ERR_CERT { return ERR_CERT }
+    if link.readFailure != 0 { return link.readFailure }
+    return link.writeFailure != 0 ? link.writeFailure : ERR_TLS
+}
+
 /// Connects to `host` on `port` over TLS and runs the handshake, which verifies the certificate for `host` (also sent as SNI unless it is
 /// an IP address). It takes the TCP connection of `connectTcp`, so it suspends the fiber as that does. A failed certificate check gives
 /// `ERR_CERT`, another TLS failure `ERR_TLS`, and a wait cut short gives its code (`ERR_CANCELLED`, `ERR_TIMED_OUT`).
 export fn connectTls(ctx: *FiberContext, host: String, port: u16) -> Result<TlsStream, i32> {
+    return connectTls(ctx, host, port, Vec<String>())
+}
+
+/// `connectTls` that offers the application protocols `protocols` (ALPN), the most wanted first, such as "h2" and "http/1.1".
+/// `protocol` of the stream says which one the server chose.
+export fn connectTls(ctx: *FiberContext, host: String, port: u16, protocols: Vec<String>) -> Result<TlsStream, i32> {
     local tcp := connectTcp(ctx, host.clone(), port)
     if tcp.isErr() { return Result.Err(tcp.unwrapErr()) }
     local link := new TlsLink(tcp.unwrap())
     local over: TlsTransport = link
-    local r := tlsClientOver(&link.tls, over, host.cstr(), TLS_1_2, TLS_1_3)
-    if r != TLS_OK {
-        local code := link.failure != 0 ? link.failure : (r == TLS_ERR_CERT ? ERR_CERT : ERR_TLS)
+    local config := TlsClientConfig()
+    config.protocols = protocols
+    local code := handshakeError(link, tlsClientOverWith(&link.tls, over, host.cstr(), &config))
+    if code != 0 {
         delete link
         return Result.Err(code)
     }
@@ -620,24 +670,47 @@ export fn connectTls(ctx: *FiberContext, host: String, port: u16) -> Result<TlsS
 export class TlsListener {
     tcp: TcpListener
     creds: TlsCredentials
+    protocols: Vec<String>          // ALPN, the most wanted first; empty: ALPN is not answered
 
     fn init(self, tcp: TcpListener, creds: TlsCredentials) {
         self.tcp = tcp
         self.creds = creds
+        self.protocols = Vec<String>()
     }
 
     fn drop(self) { tlsFreeCredentials(&self.creds) }
 
-    /// The next connection, after its TLS handshake. The handshake runs on the calling fiber, so accept in a loop that spawns a fiber
-    /// for each connection.
+    /// The next connection, after its TLS handshake: `acceptTcp` and `handshake` in one, for a server whose clients it trusts. The
+    /// handshake runs on the calling fiber, so a client that stays silent holds up the ones behind it.
     fn accept(self) -> Result<TlsStream, i32> {
         local got := self.tcp.accept()
         if got.isErr() { return Result.Err(got.unwrapErr()) }
-        local link := new TlsLink(got.unwrap())
+        local tcp := got.unwrap()
+        return self.handshake(&tcp)
+    }
+
+    /// The next connection before its handshake. A server calls this in its accept loop and `handshake` on a fiber of the
+    /// connection, inside `ctx.timeout`.
+    fn acceptTcp(self) -> Result<TcpStream, i32> { return self.tcp.accept() }
+
+    /// Runs the server side of the handshake on `tcp`, on the calling fiber and the context of `tcp`, which may come from any
+    /// listener. It takes over the connection: `tcp` is closed afterwards, whatever the result. A `tcp` with bytes that were received
+    /// and not read gives `ERR_TLS`.
+    fn handshake(self, tcp: *TcpStream) -> Result<TlsStream, i32> {
+        // Bytes that came as plain text must not pass for bytes of the TLS stream (the STARTTLS injection).
+        if tcp.buffered() > 0 {
+            tcp.close()
+            return Result.Err(ERR_TLS)
+        }
+        local taken := TcpStream(tcp.sock.ctx, tcp.sock.fd)
+        taken.sock.borrowed = tcp.sock.borrowed
+        tcp.sock.fd = -1
+        local link := new TlsLink(taken)
         local over: TlsTransport = link
-        local r := tlsServerOver(&link.tls, over, &self.creds)
-        if r != TLS_OK {
-            local code := link.failure != 0 ? link.failure : ERR_TLS
+        local config := TlsServerConfig(&self.creds)
+        for p in self.protocols { config.protocols.push(p.clone()) }
+        local code := handshakeError(link, tlsServerOverWith(&link.tls, over, &config))
+        if code != 0 {
             delete link
             return Result.Err(code)
         }
@@ -650,6 +723,13 @@ export class TlsListener {
 
 /// Listens on `address` and port for TLS, with the PEM certificate chain at `certPath` and the private key at `keyPath`.
 export fn listenTls(ctx: *FiberContext, address: String, port: u16, certPath: String, keyPath: String) -> Result<TlsListener, i32> {
+    return listenTls(ctx, address, port, certPath, keyPath, Vec<String>())
+}
+
+/// `listenTls` for a server that speaks the application protocols `protocols` (ALPN), the most wanted first. A client that offers
+/// only others is refused; one that offers none is served.
+export fn listenTls(ctx: *FiberContext, address: String, port: u16, certPath: String, keyPath: String,
+                    protocols: Vec<String>) -> Result<TlsListener, i32> {
     local listener := listenTcp(ctx, address, port)
     if listener.isErr() { return Result.Err(listener.unwrapErr()) }
     local creds := TlsCredentials { }
@@ -657,7 +737,9 @@ export fn listenTls(ctx: *FiberContext, address: String, port: u16, certPath: St
         tlsFreeCredentials(&creds)
         return Result.Err(ERR_TLS)
     }
-    return Result.Ok(TlsListener(listener.unwrap(), creds))
+    local server := TlsListener(listener.unwrap(), creds)
+    server.protocols = protocols
+    return Result.Ok(server)
 }
 
 /// A received datagram and who sent it.

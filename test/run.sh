@@ -15,7 +15,7 @@ for src in examples/*.xl; do
   name=$(basename "$src" .xl)
   xl build "$src" -o "$work/$name.exe"; ok=$?
   case $name in
-    echo | http) ;;                                     # servers: built only
+    echo) ;;                                            # a server: built only
     *) [ $ok = 0 ] && { timeout 60 "$work/$name.exe" >"$work/log" 2>&1 || { ok=1; cat "$work/log"; }; } ;;
   esac
   if [ $ok = 0 ]; then echo "ok   [$src]"; else echo "FAIL [$src]"; fail=1; fi
