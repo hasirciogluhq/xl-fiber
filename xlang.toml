@@ -1,5 +1,5 @@
 [package]
-name = "xl-fiber"
+name = "github.com/hasirciogluhq/xl-fiber"
 description = "Asynchronous runtime for xlang: fibers, scheduling, timers and async I/O"
 root = "src"
 
