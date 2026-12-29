@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.3](https://github.com/hasirciogluhq/xl-fiber/compare/v0.8.2...v0.8.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* name the package by its address ([5daeaf5](https://github.com/hasirciogluhq/xl-fiber/commit/5daeaf55e3721df89331dd408414e333a56322ad))
+
 ## [0.8.2](https://github.com/hasirciogluhq/xl-fiber/compare/v0.8.1...v0.8.2) (2026-12-29)
 
 
