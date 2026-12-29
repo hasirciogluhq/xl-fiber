@@ -4,5 +4,5 @@ description = "Asynchronous runtime for xlang: fibers, scheduling, timers and as
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-color" = "v0.1.3"
+"github.com/hasirciogluhq/xl-color" = "v0.2.3"
 "github.com/hasirciogluhq/xl-xls" = "v0.4.0"
