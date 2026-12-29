@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.2](https://github.com/hasirciogluhq/xl-fiber/compare/v0.8.1...v0.8.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([b50a2d9](https://github.com/hasirciogluhq/xl-fiber/commit/b50a2d9cf96b464955ae4f3f71929fce43fc30fa))
+
 ## [0.8.1](https://github.com/hasirciogluhq/xl-fiber/compare/v0.8.0...v0.8.1) (2026-12-29)
 
 
